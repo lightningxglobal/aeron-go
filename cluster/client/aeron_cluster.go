@@ -70,8 +70,15 @@ const (
 	clientAwaitPublicationConnected
 	clientAwaitConnectReply
 	clientConnected
+	// The leader is lost (ingress disconnected); keep the session and wait for NewLeaderEvent. Same as Java AeronCluster AWAIT_NEW_LEADER.
+	clientAwaitNewLeader
+	// NewLeaderEvent received, waiting for the ingress publication to the new leader to connect. Same as Java AWAIT_NEW_LEADER_CONNECTION.
+	clientAwaitNewLeaderConnection
 	clientClosed
 )
+
+// Java AeronCluster.Context.messageTimeoutNs default: after NewLeaderEvent, how long to wait for the new leader's ingress to connect.
+const newLeaderConnectionTimeout = 5 * time.Second
 
 const (
 	protocolMajorVersion = 0
@@ -181,21 +188,61 @@ func (ac *AeronCluster) Poll() int {
 		if ac.ingressPub.IsConnected() {
 			return ac.pollEgress(10)
 			// TODO: check if state == closed
-		} else {
-			ac.egressListener.OnDisconnect(ac, "ingress publication disconnected")
+		}
+		// Same as Java: don't drop the session, wait for the new leader to announce itself via NewLeaderEvent on egress.
+		ac.onDisconnected()
+		return 1
+	case clientAwaitNewLeader, clientAwaitNewLeaderConnection:
+		if ac.state == clientAwaitNewLeaderConnection && ac.ingressPub != nil && ac.ingressPub.IsConnected() {
+			ac.state = clientConnected
+			return 1
+		}
+		work := ac.pollEgress(10)
+		if (ac.state == clientAwaitNewLeader || ac.state == clientAwaitNewLeaderConnection) &&
+			time.Now().UnixMilli() > ac.awaitTimeoutTime {
+			// Java closes the client at this point; aeron-go's previous behavior was to reconnect with a new session, which we keep as the fallback.
+			logger.Warningf("timed out waiting for new leader (state=%v), reconnecting with a new session", ac.state)
+			ac.closeLeaderPublication()
+			ac.egressListener.OnDisconnect(ac, "timed out waiting for new leader")
 			ac.state = clientCreatePublications
 		}
+		return work
 	}
 	return 0
+}
+
+// onDisconnected corresponds to Java AeronCluster.onDisconnected: close the ingress to the old leader, keep the session, and wait for a new leader.
+func (ac *AeronCluster) onDisconnected() {
+	logger.Infof("ingress to leader memberId=%d disconnected, awaiting new leader", ac.leaderMemberId)
+	ac.closeLeaderPublication()
+	ac.state = clientAwaitNewLeader
+	ac.awaitTimeoutTime = time.Now().UnixMilli() + ac.opts.NewLeaderTimeout.Milliseconds()
+}
+
+// closeLeaderPublication closes the ingress publication to the current leader, and clears the member's reference to it as well,
+// otherwise if the same member is re-elected it would reuse an already closed publication.
+func (ac *AeronCluster) closeLeaderPublication() {
+	if member := ac.memberByIdMap[ac.leaderMemberId]; member != nil && member.publication == ac.ingressPub {
+		member.close()
+	} else if ac.ingressPub != nil {
+		if err := ac.ingressPub.Close(); err != nil {
+			logger.Warningf("error closing ingress publication: %v", err)
+		}
+	}
+	ac.ingressPub = nil
 }
 
 func (ac *AeronCluster) Offer(buffer *atomic.Buffer, offset, length int32) int64 {
 	if ac.state != clientConnected {
 		return aeron.NotConnected
-	} else {
-		hdrBuf := ac.sessionMsgHdrBuffer
-		return ac.ingressPub.Offer2(hdrBuf, 0, hdrBuf.Capacity(), buffer, offset, length, nil)
 	}
+	hdrBuf := ac.sessionMsgHdrBuffer
+	result := ac.ingressPub.Offer2(hdrBuf, 0, hdrBuf.Capacity(), buffer, offset, length, nil)
+	// Same as Java trackIngressPublicationResult: an offer that finds the connection gone enters the await-new-leader state immediately.
+	if result == aeron.NotConnected || result == aeron.PublicationClosed {
+		ac.onDisconnected()
+	}
+	return result
 }
 
 func (ac *AeronCluster) SendKeepAlive() bool {
@@ -430,18 +477,34 @@ func (ac *AeronCluster) onNewLeaderEvent(buffer *atomic.Buffer, offset, length i
 	buffer.WriteBytes(&buf, offset, length)
 	if err := e.Decode(marshaller, &buf, version, blockLength, true); err != nil {
 		logger.Errorf("new leader event decode error: %v", err)
-	} else if ac.state == clientConnected && e.ClusterSessionId == ac.clusterSessionId {
+	} else if ac.hasSession() && e.ClusterSessionId == ac.clusterSessionId {
+		// Same as Java onNewLeader: switch to the new leader's ingress, keep the session, and wait for the new ingress to connect.
+		ac.closeLeaderPublication()
 		ac.leadershipTermId = e.LeadershipTermId
 		ac.leaderMemberId = e.LeaderMemberId
 		ac.sessionMsgHdrBuffer.PutInt64(cluster.SBEHeaderLength, e.LeadershipTermId)
 		ac.keepAliveBuffer.PutInt64(cluster.SBEHeaderLength, e.LeadershipTermId)
 		if ac.opts.IngressEndpoints != "" {
-			if err := ac.ingressPub.Close(); err != nil {
-				logger.Warningf("error closing ingress publication: %v", err)
-			}
-			ac.ingressPub = nil
 			ac.updateMemberEndpoints(string(e.IngressEndpoints))
+			if ac.ingressPub == nil { // the event didn't carry endpoints: use the leader's entry from the configured endpoints
+				if member := ac.memberByIdMap[ac.leaderMemberId]; member != nil {
+					if member.publication == nil {
+						if pub, err := ac.createIngressPublication(member.endpoint); err == nil {
+							member.publication = pub
+						} else {
+							logger.Warning(err)
+						}
+					}
+					ac.ingressPub = member.publication
+				}
+			}
+		} else if pub, err := ac.createIngressPublication(ac.opts.IngressChannel); err == nil {
+			ac.ingressPub = pub
+		} else {
+			logger.Warning(err)
 		}
+		ac.state = clientAwaitNewLeaderConnection
+		ac.awaitTimeoutTime = time.Now().UnixMilli() + newLeaderConnectionTimeout.Milliseconds()
 		ac.fragmentAssembler.Clear()
 		ac.egressListener.OnNewLeader(ac, e.LeadershipTermId, e.LeaderMemberId)
 	} else {
@@ -484,7 +547,7 @@ func (ac *AeronCluster) onSessionEvent(buffer *atomic.Buffer, offset, length int
 			ac.state = clientDisconnected
 			ac.nextRetryConnectTime = time.Now().UnixMilli() + time.Minute.Milliseconds()
 		}
-	} else if ac.state == clientConnected && e.ClusterSessionId == ac.clusterSessionId {
+	} else if ac.hasSession() && e.ClusterSessionId == ac.clusterSessionId {
 		if e.Code == codecs.EventCode.CLOSED {
 			ac.egressListener.OnDisconnect(ac, string(e.Detail))
 			ac.state = clientClosed
@@ -497,6 +560,11 @@ func (ac *AeronCluster) onSessionEvent(buffer *atomic.Buffer, offset, length int
 		logger.Debugf("ignored session event - state=%v thisSessionId=%d targetSessionId=%d code=%d (%s)",
 			ac.state, ac.clusterSessionId, e.ClusterSessionId, e.Code, string(e.Detail))
 	}
+}
+
+// hasSession: the session is established (including while waiting for a new leader during a leader failover).
+func (ac *AeronCluster) hasSession() bool {
+	return ac.state == clientConnected || ac.state == clientAwaitNewLeader || ac.state == clientAwaitNewLeaderConnection
 }
 
 func (ac *AeronCluster) closeNonLeaderPublications() {
@@ -515,7 +583,7 @@ func (ac *AeronCluster) onSessionMessage(buffer *atomic.Buffer, offset, length i
 	leadershipTermId := buffer.GetInt64(offset)
 	clusterSessionId := buffer.GetInt64(offset + 8)
 	timestamp := buffer.GetInt64(offset + 16)
-	if ac.state != clientConnected {
+	if !ac.hasSession() {
 		logger.Debugf("received unexpected session message - leadershipTermId=%d clusterSessionId=%d state=%v",
 			leadershipTermId, clusterSessionId, ac.state)
 	} else if clusterSessionId == ac.clusterSessionId {
