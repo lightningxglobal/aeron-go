@@ -148,8 +148,8 @@ type RawDataField struct {
 }
 
 func (f *RawDataField) Wrap(buffer *atomic.Buffer, offset int, length int32) int {
-	ptr := uintptr(buffer.Ptr()) + uintptr(offset)
-	f.buf.Wrap(unsafe.Pointer(ptr), length)
+	ptr := unsafe.Add(buffer.Ptr(), offset)
+	f.buf.Wrap(ptr, length)
 
 	return int(length)
 }
@@ -198,8 +198,8 @@ func (fld *LengthAndRawDataField) Wrap(buffer *atomic.Buffer, rawOffset int) int
 	fld.lenOffset = unsafe.Pointer(uintptr(buffer.Ptr()) + uintptr(offset))
 
 	atomic.BoundsCheck(offset+4, fld.Length(), buffer.Capacity())
-	ptr := uintptr(buffer.Ptr()) + uintptr(offset+4)
-	fld.buf.Wrap(unsafe.Pointer(ptr), buffer.Capacity()-offset)
+	ptr := unsafe.Add(buffer.Ptr(), offset+4)
+	fld.buf.Wrap(ptr, buffer.Capacity()-offset)
 
 	return 4 + int(fld.Length()) + offsetAdjustment
 }
