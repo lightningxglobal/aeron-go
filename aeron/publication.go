@@ -123,6 +123,13 @@ func (pub *Publication) InitialTermID() int32 {
 	return pub.initialTermID
 }
 
+// MaxPayloadLength returns the immutable single-frame payload capacity cached
+// at construction. It does not access mapped buffers and remains safe to query
+// after the publication is closed.
+func (pub *Publication) MaxPayloadLength() int32 {
+	return pub.maxPayloadLength
+}
+
 // IsConnected returns whether this publication is connected to the driver (not whether it has any Subscriptions)
 func (pub *Publication) IsConnected() bool {
 	return !pub.IsClosed() && pub.metaData.IsConnected.Get() == 1
@@ -305,7 +312,12 @@ func (pub *Publication) TryClaim(length int32, bufferClaim *logbuffer.Claim) int
 	termAppender := pub.appenders[termIndex]
 	rawTail := termAppender.RawTail()
 	termOffset := rawTail & 0xFFFFFFFF
-	position := computeTermBeginPosition(logbuffer.TermID(rawTail), pub.positionBitsToShift, pub.initialTermID) + termOffset
+	termId := logbuffer.TermID(rawTail)
+	position := computeTermBeginPosition(termId, pub.positionBitsToShift, pub.initialTermID) + termOffset
+
+	if termCount != (termId - pub.metaData.InitTermID.Get()) {
+		return AdminAction
+	}
 
 	if position < limit {
 		resultingOffset, termId := termAppender.Claim(length, bufferClaim)
