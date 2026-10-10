@@ -914,13 +914,10 @@ func (cc *ClientConductor) OnUnavailableCounter(registrationId int64, counterId 
 func (cc *ClientConductor) OnClientTimeout(clientID int64) {
 	logger.Debugf("OnClientTimeout: clientID=%d", clientID)
 
-	cc.adminLock.Lock()
-	defer cc.adminLock.Unlock()
-
 	if clientID == cc.driverProxy.ClientID() {
 		errStr := fmt.Sprintf("OnClientTimeout for ClientID:%d", clientID)
 		cc.onError(errors.New(errStr))
-		cc.running.Set(false)
+		cc.closeAllResources(time.Now().UnixNano())
 	}
 }
 
@@ -1169,17 +1166,27 @@ func (cc *ClientConductor) CounterReader() *ctr.Reader {
 func (cc *ClientConductor) closeAllResources(now int64) {
 	var err error
 	if cc.running.CompareAndSet(true, false) {
-		for _, pub := range cc.pubs {
-			if pub != nil && pub.publication != nil {
+		// Release removes entries by swapping in the last element.
+		for i := len(cc.pubs) - 1; i >= 0; i-- {
+			pub := cc.pubs[i]
+			if pub == nil {
+				continue
+			}
+			if pub.publication != nil {
 				err = pub.publication.Close()
-				if err != nil {
-					cc.onError(err)
-				}
+			} else if pub.buffers != nil {
+				err = cc.releasePublication(pub.regID)
+			} else {
+				continue
+			}
+			if err != nil {
+				cc.onError(err)
 			}
 		}
 		cc.pubs = nil
 
-		for _, sub := range cc.subs {
+		for i := len(cc.subs) - 1; i >= 0; i-- {
+			sub := cc.subs[i]
 			if sub != nil && sub.subscription != nil {
 				err = sub.subscription.Close()
 				if err != nil {
