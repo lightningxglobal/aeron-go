@@ -17,6 +17,8 @@ limitations under the License.
 package aeron
 
 import (
+	"sync"
+
 	"github.com/lirm/aeron-go/aeron/atomic"
 	"github.com/lirm/aeron-go/aeron/logbuffer"
 	"github.com/lirm/aeron-go/aeron/logbuffer/term"
@@ -29,6 +31,7 @@ type image struct {
 	termBuffers        [logbuffer.PartitionCount]*atomic.Buffer
 	subscriberPosition Position
 	header             logbuffer.Header
+	closeMu            sync.Mutex
 	isClosed           atomic.Bool
 	isEos              bool
 
@@ -267,11 +270,16 @@ func (image *image) ActiveTransportCount() int32 {
 
 // Close the image and mappings. The image becomes unusable after closing.
 func (image *image) Close() error {
+	image.closeMu.Lock()
+	defer image.closeMu.Unlock()
+
 	var err error
-	if image.isClosed.CompareAndSet(false, true) {
+	if !image.IsClosed() {
 		image.finalPosition = image.subscriberPosition.get()
 		image.isEos = image.finalPosition >=
 			image.logBuffers.Meta().EndOfStreamPosOff.Get()
+		// Publish the complete final snapshot before closed readers can use it.
+		image.isClosed.Set(true)
 		logger.Debugf("Closing %v", image)
 		err = image.logBuffers.Close()
 	}
