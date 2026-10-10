@@ -139,14 +139,6 @@ func LoggingUnavailableImageListener(image aeron.Image) {
 	logger.Infof("NewUnavalableImageListener, sessionId is %d", image.SessionID())
 }
 
-// Also set globally (and set via the Options) is the protocol
-// marshalling checks. When unmarshalling we lack context so we need a
-// global copy of the options values which we set before calling
-// Poll() to ensure it's current
-//
-// Use the Options structure to set this
-var rangeChecking bool
-
 // Logging handler
 var logger = logging.MustGetLogger("archive")
 
