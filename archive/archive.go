@@ -41,6 +41,8 @@ type Archive struct {
 	Events       *RecordingEventsAdapter // For async recording events (must be enabled)
 	Listeners    *ArchiveListeners       // Per client event listeners for async callbacks
 	mtx          sync.Mutex              // To ensure no overlapped I/O on archive RPC calls
+	closed       bool                    // Protected by mtx; owned resources are released once
+	closeErr     error                   // Preserve the result for repeated Close calls
 }
 
 // Constant values used to control behaviour of StartReplay
@@ -187,8 +189,7 @@ func AddSessionIdToChannel(channel string, sessionID int32) (string, error) {
 // NewArchive factory method to create an Archive instance
 // You may provide your own archive Options or otherwise one will be created from defaults
 // You may provide your own aeron Context or otherwise one will be created from defaults
-func NewArchive(options *Options, context *aeron.Context) (*Archive, error) {
-	var err error
+func NewArchive(options *Options, context *aeron.Context) (_ *Archive, err error) {
 
 	archive := new(Archive)
 	archive.aeron = new(aeron.Aeron)
@@ -196,7 +197,9 @@ func NewArchive(options *Options, context *aeron.Context) (*Archive, error) {
 
 	defer func() {
 		if err != nil {
-			archive.Close()
+			if closeErr := archive.Close(); closeErr != nil {
+				err = errors.Join(err, closeErr)
+			}
 		}
 	}()
 
@@ -355,20 +358,35 @@ func (archive *Archive) Close() error {
 	archive.mtx.Lock()
 	defer archive.mtx.Unlock()
 
+	if archive.closed {
+		return archive.closeErr
+	}
+	archive.closed = true
+
+	var errs []error
 	if archive.Proxy.Publication != nil {
-		archive.Proxy.CloseSessionRequest()
-		archive.Proxy.Publication.Close()
+		if err := archive.Proxy.CloseSessionRequest(); err != nil {
+			errs = append(errs, fmt.Errorf("close archive session: %w", err))
+		}
+		if err := archive.Proxy.Publication.Close(); err != nil {
+			errs = append(errs, fmt.Errorf("close archive request publication: %w", err))
+		}
 	}
 
 	if archive.Control.Subscription != nil {
-		archive.Control.Subscription.Close()
+		if err := archive.Control.Subscription.Close(); err != nil {
+			errs = append(errs, fmt.Errorf("close archive response subscription: %w", err))
+		}
 	}
 
 	if archive.aeron != nil {
-		return archive.aeron.Close()
+		if err := archive.aeron.Close(); err != nil {
+			errs = append(errs, fmt.Errorf("close archive aeron client: %w", err))
+		}
 	}
 
-	return nil
+	archive.closeErr = errors.Join(errs...)
+	return archive.closeErr
 }
 
 // Aeron returns the archive's aeron client.
