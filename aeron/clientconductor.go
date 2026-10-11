@@ -1021,13 +1021,13 @@ func (cc *ClientConductor) OnChannelEndpointError(corrID int64, errorMessage str
 
 	for _, pubDef := range cc.pubs {
 		if pubDef.publication != nil && pubDef.publication.ChannelStatusID() == statusIndicatorId {
-			cc.onError(fmt.Errorf(errorMessage))
+			cc.onError(errors.New(errorMessage))
 		}
 	}
 
 	for _, subDef := range cc.subs {
 		if subDef.subscription != nil && subDef.subscription.ChannelStatusId() == statusIndicatorId {
-			cc.onError(fmt.Errorf(errorMessage))
+			cc.onError(errors.New(errorMessage))
 		}
 	}
 }
