@@ -61,9 +61,10 @@ type AeronCluster struct {
 
 	nextCorrelationID      func() int64
 	resolveResponseChannel func() string
-	// Optional overrides apply only to authentication; nil uses the real publication/subscription.
+	// Optional protocol-send overrides are test seams; nil uses the real publication/subscription.
 	connectOffer                func(*atomic.Buffer) int64
 	challengeOffer              func(*atomic.Buffer) int64
+	closeOffer                  func(*atomic.Buffer) int64
 	connectPoll                 func() int
 	authenticationNow           func() time.Time
 	authenticationDeadline      time.Time
@@ -98,6 +99,8 @@ const (
 	clientAwaitNewLeader
 	// NewLeaderEvent received, waiting for the ingress publication to the new leader to connect. Same as Java AWAIT_NEW_LEADER_CONNECTION.
 	clientAwaitNewLeaderConnection
+	// An unrecoverable ingress result requires local resource cleanup on the next Poll. Same as Java AeronCluster PENDING_CLOSE.
+	clientPendingClose
 	clientClosed
 )
 
@@ -200,6 +203,9 @@ func (ac *AeronCluster) Poll() int {
 		return 0
 	}
 	switch ac.state {
+	case clientPendingClose:
+		ac.Close()
+		return 1
 	case clientDisconnected:
 		if time.Now().UnixMilli() > ac.nextRetryConnectTime {
 			ac.state = clientCreatePublications
@@ -307,8 +313,10 @@ func (ac *AeronCluster) SendKeepAlive() bool {
 }
 
 func (ac *AeronCluster) Close() {
-	if ac.IsConnected() && ac.ingressPub.IsConnected() {
-		ac.sendCloseSession()
+	if ac.IsConnected() && ac.ingressPub != nil && ac.ingressPub.IsConnected() {
+		if !ac.TryCloseSession() {
+			logger.Warning("cluster session close request was not sent")
+		}
 	}
 	if ac.ingressPub != nil {
 		if err := ac.ingressPub.Close(); err != nil {
@@ -899,16 +907,40 @@ func (ac *AeronCluster) onSessionMessage(buffer *atomic.Buffer, offset, length i
 	}
 }
 
-func (ac *AeronCluster) sendCloseSession() {
+// TryCloseSession makes a bounded attempt to send a close request for the
+// connected Cluster session. It never waits between offers.
+func (ac *AeronCluster) TryCloseSession() bool {
+	if !ac.IsConnected() || ac.ingressPub == nil || !ac.ingressPub.IsConnected() {
+		return false
+	}
+
 	buf := codecs.MakeClusterMessageBuffer(cluster.SessionCloseRequestTemplateId, 16)
 	buf.PutInt64(cluster.SBEHeaderLength, ac.leadershipTermId)
 	buf.PutInt64(cluster.SBEHeaderLength+8, ac.clusterSessionId)
 	for i := 0; i < 3; i++ {
-		if result := ac.ingressPub.Offer(buf, 0, buf.Capacity(), nil); result >= 0 {
-			return
+		var result int64
+		if ac.closeOffer != nil {
+			result = ac.closeOffer(buf)
+		} else {
+			result = ac.ingressPub.Offer(buf, 0, buf.Capacity(), nil)
 		}
-		ac.opts.IdleStrategy.Idle(0)
+		if result > 0 {
+			return true
+		}
+		if result == aeron.NotConnected || result == aeron.PublicationClosed {
+			ac.onDisconnected()
+			return false
+		}
+		if result == aeron.MaxPositionExceeded {
+			ac.closeLeaderPublication()
+			ac.state = clientPendingClose
+			return false
+		}
+		if result != aeron.BackPressured && result != aeron.AdminAction {
+			return false
+		}
 	}
+	return false
 }
 
 func (member *memberIngress) close() {
