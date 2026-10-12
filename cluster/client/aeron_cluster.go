@@ -52,8 +52,14 @@ type AeronCluster struct {
 	keepAliveBuffer      *atomic.Buffer
 	state                clientState
 	correlationId        int64
+	connectRequestBuffer *atomic.Buffer
 	nextRetryConnectTime int64
 	awaitTimeoutTime     int64
+
+	nextCorrelationID      func() int64
+	resolveResponseChannel func() string
+	// Optional override applies only to connect requests; nil uses the real publication.
+	connectOffer func(*atomic.Buffer) int64
 }
 
 type memberIngress struct {
@@ -117,6 +123,8 @@ func NewAeronCluster(
 
 	client := newAeronClusterState(options, egressListener)
 	client.aeronClient = aeronClient
+	client.nextCorrelationID = aeronClient.NextCorrelationID
+	client.resolveResponseChannel = egressSub.TryResolveChannelEndpointPort
 	client.egressSub = egressSub
 	client.ingressChannel = &ingressChannel
 	client.updateMemberEndpoints(options.IngressEndpoints)
@@ -279,8 +287,10 @@ func (ac *AeronCluster) Close() {
 		}
 		ac.egressSub = nil
 	}
-	if err := ac.aeronClient.Close(); err != nil {
-		logger.Debugf("error closing aeron client: %v", err)
+	if ac.aeronClient != nil {
+		if err := ac.aeronClient.Close(); err != nil {
+			logger.Debugf("error closing aeron client: %v", err)
+		}
 	}
 	ac.state = clientClosed
 }
@@ -330,6 +340,7 @@ func (ac *AeronCluster) updateMemberEndpoints(endpoints string) {
 }
 
 func (ac *AeronCluster) createPublications() (int, error) {
+	ac.connectRequestBuffer = nil
 	if len(ac.memberByIdMap) > 0 {
 		for _, member := range ac.memberByIdMap {
 			if member.publication == nil {
@@ -367,7 +378,7 @@ func (ac *AeronCluster) createIngressPublication(endpoint string) (*aeron.Public
 }
 
 func (ac *AeronCluster) awaitPublicationConnected() (int, error) {
-	responseChannel := ac.egressSub.TryResolveChannelEndpointPort()
+	responseChannel := ac.resolveResponseChannel()
 	if responseChannel == "" {
 		// TODO: Is this an error or success condition?
 		return 0, nil
@@ -397,22 +408,41 @@ func (ac *AeronCluster) awaitPublicationConnected() (int, error) {
 				}
 			}
 		}
-	} else if ac.ingressPub.IsConnected() && ac.sendConnectRequest(responseChannel) == nil {
-		ac.state = clientAwaitConnectReply
-		ac.awaitTimeoutTime = now + (3 * time.Second).Milliseconds()
+	} else if ac.ingressPub.IsConnected() {
+		err := ac.sendConnectRequest(responseChannel)
+		if err == nil {
+			ac.state = clientAwaitConnectReply
+			ac.awaitTimeoutTime = now + (3 * time.Second).Milliseconds()
+		} else if !errors.Is(err, TemporaryError) {
+			return 0, err
+		}
 	}
 	return 0, nil
 }
 
 // Returns nil on success, TemporaryError, or any other error is a permanent error.
 func (ac *AeronCluster) sendConnectRequest(responseChannel string) error {
-	ac.correlationId = ac.aeronClient.NextCorrelationID()
-	buffer, err := ac.encodeConnectRequest(ac.correlationId, responseChannel)
-	if err != nil {
-		return err
+	if ac.connectRequestBuffer == nil {
+		if err := ac.prepareConnectRequest(ac.nextCorrelationID(), responseChannel); err != nil {
+			ac.state = clientClosed
+			ac.connectRequestBuffer = nil
+			ac.correlationId = cluster.NullValue
+			ac.awaitTimeoutTime = 0
+			ac.nextRetryConnectTime = 0
+			ac.fragmentAssembler.Clear()
+			ac.egressListener.OnError(ac, err.Error())
+			return err
+		}
 	}
-	result := ac.ingressPub.Offer(buffer, 0, buffer.Capacity(), nil)
+	buffer := ac.connectRequestBuffer
+	var result int64
+	if ac.connectOffer != nil {
+		result = ac.connectOffer(buffer)
+	} else {
+		result = ac.ingressPub.Offer(buffer, 0, buffer.Capacity(), nil)
+	}
 	if result >= 0 {
+		ac.connectRequestBuffer = nil
 		return nil
 	} else {
 		return fmt.Errorf("%w, failed to send connect request, channel=%s result=%d",
@@ -420,12 +450,39 @@ func (ac *AeronCluster) sendConnectRequest(responseChannel string) error {
 	}
 }
 
+// prepareConnectRequest retains the correlation and encoded bytes until the request is offered.
+func (ac *AeronCluster) prepareConnectRequest(correlationID int64, responseChannel string) error {
+	if ac.connectRequestBuffer != nil {
+		return nil
+	}
+	buffer, err := ac.encodeConnectRequest(correlationID, responseChannel)
+	if err != nil {
+		return err
+	}
+	ac.correlationId = correlationID
+	ac.connectRequestBuffer = buffer
+	return nil
+}
+
 func (ac *AeronCluster) encodeConnectRequest(correlationID int64, responseChannel string) (*atomic.Buffer, error) {
+	supplier := ac.opts.CredentialsSupplier
+	if supplier == nil {
+		supplier = NullCredentialsSupplier{}
+	}
+	credentials, err := supplier.EncodedCredentials()
+	if err != nil {
+		return nil, errors.New("failed to supply encoded credentials")
+	}
+	if len(credentials) > MaxCredentialsLength {
+		return nil, fmt.Errorf("encoded credentials length %d exceeds maximum %d", len(credentials), MaxCredentialsLength)
+	}
+	credentials = append([]byte(nil), credentials...)
 	req := codecs.SessionConnectRequest{
-		CorrelationId:    correlationID,
-		ResponseStreamId: ac.opts.EgressStreamId,
-		Version:          int32(protocolSemanticVersion),
-		ResponseChannel:  []byte(responseChannel),
+		CorrelationId:      correlationID,
+		ResponseStreamId:   ac.opts.EgressStreamId,
+		Version:            int32(protocolSemanticVersion),
+		ResponseChannel:    []byte(responseChannel),
+		EncodedCredentials: credentials,
 	}
 	header := codecs.MessageHeader{
 		BlockLength: req.SbeBlockLength(),
