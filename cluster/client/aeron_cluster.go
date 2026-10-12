@@ -32,11 +32,11 @@ import (
 )
 
 var logger = logging.MustGetLogger("cluster-client")
-var marshaller = codecs.NewSbeGoMarshaller()
 
 var TemporaryError = errors.New("temporary error")
 
 type AeronCluster struct {
+	marshaller           *codecs.SbeGoMarshaller
 	opts                 *Options
 	aeronClient          *aeron.Aeron
 	egressSub            *aeron.Subscription
@@ -115,26 +115,30 @@ func NewAeronCluster(
 		return nil, err
 	}
 
-	sessionMsgHdrBuf := codecs.MakeClusterMessageBuffer(cluster.SessionMessageHeaderTemplateId, cluster.SessionMessageHdrBlockLength)
+	client := newAeronClusterState(options, egressListener)
+	client.aeronClient = aeronClient
+	client.egressSub = egressSub
+	client.ingressChannel = &ingressChannel
+	client.updateMemberEndpoints(options.IngressEndpoints)
 
+	return client, nil
+}
+
+func newAeronClusterState(options *Options, egressListener EgressListener) *AeronCluster {
 	client := &AeronCluster{
+		marshaller:          codecs.NewSbeGoMarshaller(),
 		opts:                options,
-		aeronClient:         aeronClient,
-		egressSub:           egressSub,
-		ingressChannel:      &ingressChannel,
 		clusterSessionId:    cluster.NullValue,
 		leadershipTermId:    cluster.NullValue,
 		leaderMemberId:      cluster.NullValue,
 		memberByIdMap:       make(map[int32]*memberIngress),
 		egressListener:      egressListener,
 		state:               clientDisconnected,
-		sessionMsgHdrBuffer: sessionMsgHdrBuf,
+		sessionMsgHdrBuffer: codecs.MakeClusterMessageBuffer(cluster.SessionMessageHeaderTemplateId, cluster.SessionMessageHdrBlockLength),
 		keepAliveBuffer:     codecs.MakeClusterMessageBuffer(cluster.SessionKeepAliveTemplateId, 16),
 	}
 	client.fragmentAssembler = aeron.NewFragmentAssembler(client.onFragment, 0)
-	client.updateMemberEndpoints(options.IngressEndpoints)
-
-	return client, nil
+	return client
 }
 
 func (ac *AeronCluster) ClusterSessionId() int64 {
@@ -403,8 +407,22 @@ func (ac *AeronCluster) awaitPublicationConnected() (int, error) {
 // Returns nil on success, TemporaryError, or any other error is a permanent error.
 func (ac *AeronCluster) sendConnectRequest(responseChannel string) error {
 	ac.correlationId = ac.aeronClient.NextCorrelationID()
+	buffer, err := ac.encodeConnectRequest(ac.correlationId, responseChannel)
+	if err != nil {
+		return err
+	}
+	result := ac.ingressPub.Offer(buffer, 0, buffer.Capacity(), nil)
+	if result >= 0 {
+		return nil
+	} else {
+		return fmt.Errorf("%w, failed to send connect request, channel=%s result=%d",
+			TemporaryError, ac.ingressPub.Channel(), result)
+	}
+}
+
+func (ac *AeronCluster) encodeConnectRequest(correlationID int64, responseChannel string) (*atomic.Buffer, error) {
 	req := codecs.SessionConnectRequest{
-		CorrelationId:    ac.correlationId,
+		CorrelationId:    correlationID,
 		ResponseStreamId: ac.opts.EgressStreamId,
 		Version:          int32(protocolSemanticVersion),
 		ResponseChannel:  []byte(responseChannel),
@@ -416,20 +434,13 @@ func (ac *AeronCluster) sendConnectRequest(responseChannel string) error {
 		Version:     req.SbeSchemaVersion(),
 	}
 	writer := new(bytes.Buffer)
-	if err := header.Encode(marshaller, writer); err != nil {
-		return err
+	if err := header.Encode(ac.marshaller, writer); err != nil {
+		return nil, err
 	}
-	if err := req.Encode(marshaller, writer, true); err != nil {
-		return err
+	if err := req.Encode(ac.marshaller, writer, true); err != nil {
+		return nil, err
 	}
-	buffer := atomic.MakeBuffer(writer.Bytes())
-	result := ac.ingressPub.Offer(buffer, 0, buffer.Capacity(), nil)
-	if result >= 0 {
-		return nil
-	} else {
-		return fmt.Errorf("%w, failed to send connect request, channel=%s result=%d",
-			TemporaryError, ac.ingressPub.Channel(), result)
-	}
+	return atomic.MakeBuffer(writer.Bytes()), nil
 }
 
 func (ac *AeronCluster) pollEgress(fragmentLimit int) int {
@@ -463,7 +474,7 @@ func (ac *AeronCluster) onFragment(buffer *atomic.Buffer, offset, length int32, 
 		e := codecs.Challenge{}
 		buf := bytes.Buffer{}
 		buffer.WriteBytes(&buf, offset, length)
-		if err := e.Decode(marshaller, &buf, version, blockLength, true); err != nil {
+		if err := e.Decode(ac.marshaller, &buf, version, blockLength, true); err != nil {
 			logger.Errorf("new leader event decode error: %v", err)
 		} else {
 			logger.Warningf("received challenge, corrId=%d clusterSessionId=%d", e.CorrelationId, e.ClusterSessionId)
@@ -475,7 +486,7 @@ func (ac *AeronCluster) onNewLeaderEvent(buffer *atomic.Buffer, offset, length i
 	e := codecs.NewLeaderEvent{}
 	buf := bytes.Buffer{}
 	buffer.WriteBytes(&buf, offset, length)
-	if err := e.Decode(marshaller, &buf, version, blockLength, true); err != nil {
+	if err := e.Decode(ac.marshaller, &buf, version, blockLength, true); err != nil {
 		logger.Errorf("new leader event decode error: %v", err)
 	} else if ac.hasSession() && e.ClusterSessionId == ac.clusterSessionId {
 		// Same as Java onNewLeader: switch to the new leader's ingress, keep the session, and wait for the new ingress to connect.
@@ -517,7 +528,7 @@ func (ac *AeronCluster) onSessionEvent(buffer *atomic.Buffer, offset, length int
 	e := codecs.SessionEvent{}
 	buf := bytes.Buffer{}
 	buffer.WriteBytes(&buf, offset, length)
-	if err := e.Decode(marshaller, &buf, version, blockLength, true); err != nil {
+	if err := e.Decode(ac.marshaller, &buf, version, blockLength, true); err != nil {
 		logger.Errorf("session event decode error: %v", err)
 	} else if ac.state == clientAwaitConnectReply && e.CorrelationId == ac.correlationId {
 		switch e.Code {
