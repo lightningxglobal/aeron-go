@@ -20,6 +20,7 @@ import (
 	"github.com/lirm/aeron-go/aeron"
 	"github.com/lirm/aeron-go/aeron/logbuffer/term"
 	"github.com/lirm/aeron-go/archive"
+	"github.com/lirm/aeron-go/archive/codecs"
 )
 
 const LiveAddMaxWindow = int32(32 * 1024 * 1024)
@@ -69,6 +70,7 @@ type ReplayMerge struct {
 	isReplayActive         bool
 	isReplayStopRequested  bool
 	isReplayStopConfirmed  bool
+	liveTransportObserved  bool
 	state                  State
 	image                  aeron.Image
 
@@ -78,6 +80,11 @@ type ReplayMerge struct {
 	liveDestination   string
 	replayEndpoint    string
 	replayChannelUri  aeron.ChannelUri
+
+	nextCorrelationIDFn   func() int64
+	stopReplayRequestFn   func(int64, int64) error
+	closeResourcesFn      func(State)
+	pollControlResponseFn func() (int, archive.ControlResults, int64)
 }
 
 // NewReplayMerge creates a ReplayMerge to manage the merging of a replayed stream and switching over to live stream as
@@ -129,6 +136,10 @@ func NewReplayMerge(
 		nextTargetPosition:     aeron.NullValue,
 		positionOfLastProgress: aeron.NullValue,
 	}
+	rm.nextCorrelationIDFn = rm.archive.Aeron().NextCorrelationID
+	rm.stopReplayRequestFn = rm.archive.Proxy.StopReplayRequest
+	rm.closeResourcesFn = rm.closeResources
+	rm.pollControlResponseFn = rm.pollCurrentControlResponse
 
 	rm.replayChannelUri, err = aeron.ParseChannelUri(replayChannel)
 	if err != nil {
@@ -163,17 +174,24 @@ func NewReplayMerge(
 func (rm *ReplayMerge) Close() {
 	state := rm.state
 	if StateClosed != state {
-		if !rm.archive.Aeron().IsClosed() {
-			if StateMerged != state {
-				rm.subscription.RemoveDestination(rm.replayDestination)
-			}
+		if rm.closeResourcesFn != nil {
+			rm.closeResourcesFn(state)
+		} else {
+			rm.closeResources(state)
+		}
+		rm.setState(StateClosed)
+	}
+}
 
-			if rm.isReplayActive && !rm.isReplayStopRequested && rm.archive.Proxy.Publication.IsConnected() {
-				rm.requestStopReplay()
-			}
+func (rm *ReplayMerge) closeResources(state State) {
+	if !rm.archive.Aeron().IsClosed() {
+		if StateMerged != state {
+			rm.subscription.RemoveDestination(rm.replayDestination)
 		}
 
-		rm.setState(StateClosed)
+		if rm.isReplayActive && !rm.isReplayStopRequested && rm.archive.Proxy.Publication.IsConnected() {
+			rm.requestStopReplay()
+		}
 	}
 }
 
@@ -465,7 +483,22 @@ func (rm *ReplayMerge) attemptLiveJoin(nowMs int64) (workCount int, err error) {
 
 func (rm *ReplayMerge) stopReplay(nowMs int64) (workCount int, err error) {
 	if rm.isReplayStopConfirmed {
-		if rm.image == nil || rm.image.ActiveTransportCount() < 2 {
+		if rm.image == nil || rm.image.IsClosed() {
+			return
+		}
+
+		transportCount := rm.image.ActiveTransportCount()
+		if transportCount >= 2 {
+			if !rm.liveTransportObserved {
+				// Seeing two transports proves the live transport joined while the
+				// replay transport is still within its liveness window.
+				rm.liveTransportObserved = true
+				rm.timeOfLastProgressMs = nowMs
+				workCount++
+			}
+			return
+		}
+		if transportCount == 1 && rm.liveTransportObserved {
 			rm.setState(StateMerged)
 			workCount++
 		}
@@ -495,13 +528,27 @@ func (rm *ReplayMerge) stopReplay(nowMs int64) (workCount int, err error) {
 }
 
 func (rm *ReplayMerge) requestStopReplay() bool {
-	correlationId := rm.archive.Aeron().NextCorrelationID()
-	if rm.archive.Proxy.StopReplayRequest(correlationId, rm.replaySessionId) != nil {
+	correlationId := rm.nextStopReplayCorrelationID()
+	if rm.requestStopReplayCommand(correlationId, rm.replaySessionId) != nil {
 		return false
 	}
 	rm.activeCorrelationId = correlationId
 	rm.isReplayStopRequested = true
 	return true
+}
+
+func (rm *ReplayMerge) nextStopReplayCorrelationID() int64 {
+	if rm.nextCorrelationIDFn != nil {
+		return rm.nextCorrelationIDFn()
+	}
+	return rm.archive.Aeron().NextCorrelationID()
+}
+
+func (rm *ReplayMerge) requestStopReplayCommand(correlationID, replaySessionID int64) error {
+	if rm.stopReplayRequestFn != nil {
+		return rm.stopReplayRequestFn(correlationID, replaySessionID)
+	}
+	return rm.archive.Proxy.StopReplayRequest(correlationID, replaySessionID)
 }
 
 func (rm *ReplayMerge) setState(newState State) {
@@ -519,9 +566,13 @@ func (rm *ReplayMerge) shouldAddLiveDestination(position int64) bool {
 }
 
 func (rm *ReplayMerge) shouldStopAndRemoveReplay(position int64) bool {
-	return rm.isLiveAdded &&
+	shouldStop := rm.isLiveAdded &&
 		(rm.nextTargetPosition-position) <= ReplayRemoveThreshold &&
 		rm.image.ActiveTransportCount() >= 2
+	if shouldStop {
+		rm.liveTransportObserved = true
+	}
+	return shouldStop
 }
 
 func (rm *ReplayMerge) checkProgress(nowMs int64) error {
@@ -534,24 +585,48 @@ func (rm *ReplayMerge) checkProgress(nowMs int64) error {
 // Returns whether this succeeded, and what the error is.
 func (rm *ReplayMerge) pollForResponse() (bool, error) {
 	correlationId := rm.activeCorrelationId
-	poller := rm.archive.Control
+	pollCount, results, sessionID := rm.pollControlResponse()
 
-	if poller.Poll() > 0 && poller.Results.IsPollComplete {
-		if poller.Results.ControlResponse.ControlSessionId == rm.archive.SessionID {
-			if poller.Results.ErrorResponse != nil {
-				err := fmt.Errorf(
-					"archive response for correlationId=%d, error=%s",
-					correlationId,
-					poller.Results.ErrorResponse,
-				)
-				return false, err
-			}
+	if pollCount > 0 && results.IsPollComplete {
+		response := results.ControlResponse
+		if response == nil ||
+			response.ControlSessionId != sessionID ||
+			response.CorrelationId != correlationId ||
+			results.CorrelationId != correlationId {
+			return false, nil
 		}
-		return poller.Results.CorrelationId == correlationId, nil
+		if response.Code != codecs.ControlResponseCode.OK {
+			return false, fmt.Errorf(
+				"archive response for correlationId=%d, code=%d, error=%s",
+				correlationId,
+				response.Code,
+				response.ErrorMessage,
+			)
+		}
+		if results.ErrorResponse != nil {
+			err := fmt.Errorf(
+				"archive response for correlationId=%d, error=%s",
+				correlationId,
+				results.ErrorResponse,
+			)
+			return false, err
+		}
+		return true, nil
 	}
 	// TODO: (false, nil) is what was here before, but I suspect that (true, nil) is more accurate?
 	// Check this when revamping archive code.
 	return false, nil
+}
+
+func (rm *ReplayMerge) pollControlResponse() (int, archive.ControlResults, int64) {
+	if rm.pollControlResponseFn != nil {
+		return rm.pollControlResponseFn()
+	}
+	return rm.pollCurrentControlResponse()
+}
+
+func (rm *ReplayMerge) pollCurrentControlResponse() (int, archive.ControlResults, int64) {
+	return rm.archive.Control.Poll(), rm.archive.Control.Results, rm.archive.SessionID
 }
 
 func (rm *ReplayMerge) polledRelevantId() int64 {
