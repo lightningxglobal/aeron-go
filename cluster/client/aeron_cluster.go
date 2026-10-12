@@ -35,31 +35,41 @@ var logger = logging.MustGetLogger("cluster-client")
 
 var TemporaryError = errors.New("temporary error")
 
+var errCredentialsSupplierClosed = errors.New("credentials supplier closed client")
+
 type AeronCluster struct {
-	marshaller           *codecs.SbeGoMarshaller
-	opts                 *Options
-	aeronClient          *aeron.Aeron
-	egressSub            *aeron.Subscription
-	ingressChannel       *aeron.ChannelUri
-	ingressPub           *aeron.Publication
-	clusterSessionId     int64
-	leadershipTermId     int64
-	leaderMemberId       int32
-	memberByIdMap        map[int32]*memberIngress
-	fragmentAssembler    *aeron.FragmentAssembler
-	egressListener       EgressListener
-	sessionMsgHdrBuffer  *atomic.Buffer
-	keepAliveBuffer      *atomic.Buffer
-	state                clientState
-	correlationId        int64
-	connectRequestBuffer *atomic.Buffer
-	nextRetryConnectTime int64
-	awaitTimeoutTime     int64
+	marshaller              *codecs.SbeGoMarshaller
+	opts                    *Options
+	aeronClient             *aeron.Aeron
+	egressSub               *aeron.Subscription
+	ingressChannel          *aeron.ChannelUri
+	ingressPub              *aeron.Publication
+	clusterSessionId        int64
+	leadershipTermId        int64
+	leaderMemberId          int32
+	memberByIdMap           map[int32]*memberIngress
+	fragmentAssembler       *aeron.FragmentAssembler
+	egressListener          EgressListener
+	sessionMsgHdrBuffer     *atomic.Buffer
+	keepAliveBuffer         *atomic.Buffer
+	state                   clientState
+	correlationId           int64
+	connectRequestBuffer    *atomic.Buffer
+	challengeResponseBuffer *atomic.Buffer
+	nextRetryConnectTime    int64
+	awaitTimeoutTime        int64
 
 	nextCorrelationID      func() int64
 	resolveResponseChannel func() string
-	// Optional override applies only to connect requests; nil uses the real publication.
-	connectOffer func(*atomic.Buffer) int64
+	// Optional overrides apply only to authentication; nil uses the real publication/subscription.
+	connectOffer                func(*atomic.Buffer) int64
+	challengeOffer              func(*atomic.Buffer) int64
+	connectPoll                 func() int
+	authenticationNow           func() time.Time
+	authenticationDeadline      time.Time
+	nextAuthenticationOfferTime time.Time
+	authenticationOfferAttempts int
+	supplyingCredentials        bool
 }
 
 type memberIngress struct {
@@ -70,11 +80,19 @@ type memberIngress struct {
 
 type clientState int8
 
+type supplierCallbackState struct {
+	state            clientState
+	deadline         time.Time
+	correlationId    int64
+	clusterSessionId int64
+}
+
 const (
 	clientDisconnected clientState = iota
 	clientCreatePublications
 	clientAwaitPublicationConnected
 	clientAwaitConnectReply
+	clientAwaitChallengeResponseOffer
 	clientConnected
 	// The leader is lost (ingress disconnected); keep the session and wait for NewLeaderEvent. Same as Java AeronCluster AWAIT_NEW_LEADER.
 	clientAwaitNewLeader
@@ -85,6 +103,12 @@ const (
 
 // Java AeronCluster.Context.messageTimeoutNs default: after NewLeaderEvent, how long to wait for the new leader's ingress to connect.
 const newLeaderConnectionTimeout = 5 * time.Second
+
+const (
+	maxAuthenticationOfferAttempts   = 100
+	authenticationOfferRetryInterval = 10 * time.Millisecond
+	authenticationHandshakeTimeout   = 5 * time.Second
+)
 
 const (
 	protocolMajorVersion = 0
@@ -170,6 +194,11 @@ func (ac *AeronCluster) IsClosed() bool {
 }
 
 func (ac *AeronCluster) Poll() int {
+	if (ac.state == clientAwaitPublicationConnected || ac.isAwaitingAuthentication()) &&
+		!ac.authenticationDeadline.IsZero() && !ac.authenticationTime().Before(ac.authenticationDeadline) {
+		ac.failAuthentication(errors.New("authentication handshake deadline exceeded"))
+		return 0
+	}
 	switch ac.state {
 	case clientDisconnected:
 		if time.Now().UnixMilli() > ac.nextRetryConnectTime {
@@ -183,19 +212,25 @@ func (ac *AeronCluster) Poll() int {
 		return ret
 	case clientAwaitPublicationConnected:
 		ret, err := ac.awaitPublicationConnected()
-		if err != nil {
+		if err != nil && !ac.IsClosed() {
 			logger.Warningf("error from awaitPublicationConnected %w", err)
 		}
 		return ret
-	case clientAwaitConnectReply:
-		now := time.Now().UnixMilli()
-		if ac.ingressPub.IsConnected() && now < ac.awaitTimeoutTime {
-			return ac.pollEgress(1)
-		} else {
-			logger.Warningf("timed out waiting for session connect reply")
+	case clientAwaitConnectReply, clientAwaitChallengeResponseOffer:
+		if ac.ingressPub == nil || !ac.ingressPub.IsConnected() {
+			logger.Warningf("ingress disconnected during authentication")
+			ac.resetAuthentication()
 			ac.state = clientDisconnected
-			ac.nextRetryConnectTime = now + (30 * time.Second).Milliseconds()
+			ac.nextRetryConnectTime = time.Now().UnixMilli() + (30 * time.Second).Milliseconds()
+			return 0
 		}
+		if ac.state == clientAwaitChallengeResponseOffer {
+			return ac.offerChallengeResponse()
+		}
+		if ac.connectPoll != nil {
+			return ac.connectPoll()
+		}
+		return ac.pollEgress(1)
 	case clientConnected:
 		if ac.ingressPub.IsConnected() {
 			return ac.pollEgress(10)
@@ -292,6 +327,8 @@ func (ac *AeronCluster) Close() {
 			logger.Debugf("error closing aeron client: %v", err)
 		}
 	}
+	ac.resetAuthentication()
+	ac.nextRetryConnectTime = 0
 	ac.state = clientClosed
 }
 
@@ -340,7 +377,7 @@ func (ac *AeronCluster) updateMemberEndpoints(endpoints string) {
 }
 
 func (ac *AeronCluster) createPublications() (int, error) {
-	ac.connectRequestBuffer = nil
+	ac.resetAuthentication()
 	if len(ac.memberByIdMap) > 0 {
 		for _, member := range ac.memberByIdMap {
 			if member.publication == nil {
@@ -359,7 +396,7 @@ func (ac *AeronCluster) createPublications() (int, error) {
 		ac.ingressPub = pub
 	}
 	ac.state = clientAwaitPublicationConnected
-	ac.awaitTimeoutTime = time.Now().UnixMilli() + (5 * time.Second).Milliseconds()
+	ac.awaitTimeoutTime = ac.authenticationTime().Add(authenticationHandshakeTimeout).UnixMilli()
 	return 1, nil
 }
 
@@ -383,8 +420,9 @@ func (ac *AeronCluster) awaitPublicationConnected() (int, error) {
 		// TODO: Is this an error or success condition?
 		return 0, nil
 	}
-	now := time.Now().UnixMilli()
-	if now > ac.awaitTimeoutTime {
+	now := ac.authenticationTime().UnixMilli()
+	if ac.authenticationDeadline.IsZero() && now > ac.awaitTimeoutTime {
+		ac.resetAuthentication()
 		ac.state = clientDisconnected
 		// close publications? shouldn't be necessary unless we've hit some bug
 		ac.nextRetryConnectTime = now + (30 * time.Second).Milliseconds()
@@ -400,19 +438,18 @@ func (ac *AeronCluster) awaitPublicationConnected() (int, error) {
 					logger.Debugf("sent connect request to memberId=%d correlationId=%d channel=%s",
 						member.memberId, ac.correlationId, member.publication.Channel())
 					ac.state = clientAwaitConnectReply
-					ac.awaitTimeoutTime = now + (3 * time.Second).Milliseconds()
 					break
 				}
-				if !errors.Is(err, TemporaryError) {
-					return 0, err
+				if errors.Is(err, TemporaryError) {
+					return 0, nil
 				}
+				return 0, err
 			}
 		}
 	} else if ac.ingressPub.IsConnected() {
 		err := ac.sendConnectRequest(responseChannel)
 		if err == nil {
 			ac.state = clientAwaitConnectReply
-			ac.awaitTimeoutTime = now + (3 * time.Second).Milliseconds()
 		} else if !errors.Is(err, TemporaryError) {
 			return 0, err
 		}
@@ -422,32 +459,24 @@ func (ac *AeronCluster) awaitPublicationConnected() (int, error) {
 
 // Returns nil on success, TemporaryError, or any other error is a permanent error.
 func (ac *AeronCluster) sendConnectRequest(responseChannel string) error {
+	if ac.supplyingCredentials {
+		err := errors.New("credentials supplier reentered connect preparation")
+		ac.failAuthentication(err)
+		return err
+	}
 	if ac.connectRequestBuffer == nil {
 		if err := ac.prepareConnectRequest(ac.nextCorrelationID(), responseChannel); err != nil {
-			ac.state = clientClosed
-			ac.connectRequestBuffer = nil
-			ac.correlationId = cluster.NullValue
-			ac.awaitTimeoutTime = 0
-			ac.nextRetryConnectTime = 0
-			ac.fragmentAssembler.Clear()
-			ac.egressListener.OnError(ac, err.Error())
+			if !errors.Is(err, errCredentialsSupplierClosed) {
+				ac.failAuthentication(err)
+			}
 			return err
 		}
 	}
-	buffer := ac.connectRequestBuffer
-	var result int64
-	if ac.connectOffer != nil {
-		result = ac.connectOffer(buffer)
-	} else {
-		result = ac.ingressPub.Offer(buffer, 0, buffer.Capacity(), nil)
+	if err := ac.offerAuthentication(ac.connectRequestBuffer, ac.connectOffer, "connect"); err != nil {
+		return err
 	}
-	if result >= 0 {
-		ac.connectRequestBuffer = nil
-		return nil
-	} else {
-		return fmt.Errorf("%w, failed to send connect request, channel=%s result=%d",
-			TemporaryError, ac.ingressPub.Channel(), result)
-	}
+	ac.connectRequestBuffer = nil
+	return nil
 }
 
 // prepareConnectRequest retains the correlation and encoded bytes until the request is offered.
@@ -455,12 +484,14 @@ func (ac *AeronCluster) prepareConnectRequest(correlationID int64, responseChann
 	if ac.connectRequestBuffer != nil {
 		return nil
 	}
+	ac.beginAuthenticationMessage()
 	buffer, err := ac.encodeConnectRequest(correlationID, responseChannel)
 	if err != nil {
 		return err
 	}
 	ac.correlationId = correlationID
 	ac.connectRequestBuffer = buffer
+	ac.awaitTimeoutTime = 0
 	return nil
 }
 
@@ -469,7 +500,16 @@ func (ac *AeronCluster) encodeConnectRequest(correlationID int64, responseChanne
 	if supplier == nil {
 		supplier = NullCredentialsSupplier{}
 	}
+	before := ac.supplierCallbackState()
+	ac.supplyingCredentials = true
 	credentials, err := supplier.EncodedCredentials()
+	ac.supplyingCredentials = false
+	if ac.IsClosed() {
+		return nil, errCredentialsSupplierClosed
+	}
+	if ac.supplierCallbackState() != before {
+		return nil, errors.New("authentication changed during encoded credentials supplier callback")
+	}
 	if err != nil {
 		return nil, errors.New("failed to supply encoded credentials")
 	}
@@ -505,7 +545,13 @@ func (ac *AeronCluster) pollEgress(fragmentLimit int) int {
 }
 
 func (ac *AeronCluster) onFragment(buffer *atomic.Buffer, offset, length int32, header *logbuffer.Header) {
-	if length < cluster.SBEHeaderLength {
+	if ac.IsClosed() {
+		return
+	}
+	if offset < 0 || length < cluster.SBEHeaderLength || offset > buffer.Capacity() || length > buffer.Capacity()-offset {
+		if ac.isAwaitingAuthentication() {
+			ac.failAuthentication(errors.New("malformed authentication message header"))
+		}
 		return
 	}
 	blockLength := buffer.GetUInt16(offset)
@@ -513,8 +559,6 @@ func (ac *AeronCluster) onFragment(buffer *atomic.Buffer, offset, length int32, 
 	schemaId := buffer.GetUInt16(offset + 4)
 	version := buffer.GetUInt16(offset + 6)
 	if schemaId != cluster.ClusterSchemaId {
-		logger.Errorf("unexpected schemaId=%d templateId=%d blockLen=%d version=%d",
-			schemaId, templateId, blockLength, version)
 		return
 	}
 	offset += cluster.SBEHeaderLength
@@ -528,15 +572,201 @@ func (ac *AeronCluster) onFragment(buffer *atomic.Buffer, offset, length int32, 
 	case cluster.NewLeaderEventTemlateId:
 		ac.onNewLeaderEvent(buffer, offset, length, version, blockLength)
 	case cluster.ChallengeTemplateId:
-		e := codecs.Challenge{}
-		buf := bytes.Buffer{}
-		buffer.WriteBytes(&buf, offset, length)
-		if err := e.Decode(ac.marshaller, &buf, version, blockLength, true); err != nil {
-			logger.Errorf("new leader event decode error: %v", err)
-		} else {
-			logger.Warningf("received challenge, corrId=%d clusterSessionId=%d", e.CorrelationId, e.ClusterSessionId)
-		}
+		ac.onChallenge(buffer, offset, length, version, blockLength)
 	}
+}
+
+func (ac *AeronCluster) isAwaitingAuthentication() bool {
+	return ac.state == clientAwaitConnectReply || ac.state == clientAwaitChallengeResponseOffer
+}
+
+func (ac *AeronCluster) supplierCallbackState() supplierCallbackState {
+	return supplierCallbackState{
+		state:            ac.state,
+		deadline:         ac.authenticationDeadline,
+		correlationId:    ac.correlationId,
+		clusterSessionId: ac.clusterSessionId,
+	}
+}
+
+func (ac *AeronCluster) authenticationTime() time.Time {
+	if ac.authenticationNow != nil {
+		return ac.authenticationNow()
+	}
+	return time.Now()
+}
+
+func (ac *AeronCluster) beginAuthenticationMessage() {
+	if ac.authenticationDeadline.IsZero() {
+		ac.authenticationDeadline = ac.authenticationTime().Add(authenticationHandshakeTimeout)
+	}
+	ac.authenticationOfferAttempts = 0
+	ac.nextAuthenticationOfferTime = time.Time{}
+}
+
+// offerAuthentication is shared by connect and challenge, and never blocks Poll.
+func (ac *AeronCluster) offerAuthentication(buffer *atomic.Buffer, offer func(*atomic.Buffer) int64, stage string) error {
+	now := ac.authenticationTime()
+	if !now.Before(ac.authenticationDeadline) {
+		err := errors.New("authentication handshake deadline exceeded")
+		ac.failAuthentication(err)
+		return err
+	}
+	if now.Before(ac.nextAuthenticationOfferTime) {
+		return TemporaryError
+	}
+	ac.authenticationOfferAttempts++
+	var result int64
+	if offer != nil {
+		result = offer(buffer)
+	} else {
+		result = ac.ingressPub.Offer(buffer, 0, buffer.Capacity(), nil)
+	}
+	if result > 0 {
+		return nil
+	}
+	if (result == aeron.BackPressured || result == aeron.AdminAction) &&
+		ac.authenticationOfferAttempts < maxAuthenticationOfferAttempts {
+		ac.nextAuthenticationOfferTime = now.Add(authenticationOfferRetryInterval)
+		return TemporaryError
+	}
+	err := fmt.Errorf("%s authentication offer failed: attempt=%d result=%d", stage, ac.authenticationOfferAttempts, result)
+	ac.failAuthentication(err)
+	return err
+}
+
+// resetAuthentication discards data that must never cross connection attempts.
+func (ac *AeronCluster) resetAuthentication() {
+	ac.resetAuthenticationMessage()
+	ac.authenticationDeadline = time.Time{}
+}
+
+// Redirect changes the request but remains in the same bounded generation.
+func (ac *AeronCluster) resetAuthenticationMessage() {
+	ac.connectRequestBuffer = nil
+	ac.challengeResponseBuffer = nil
+	ac.clusterSessionId = cluster.NullValue
+	ac.correlationId = cluster.NullValue
+	ac.awaitTimeoutTime = 0
+	ac.authenticationOfferAttempts = 0
+	ac.nextAuthenticationOfferTime = time.Time{}
+	ac.fragmentAssembler.Clear()
+}
+
+func (ac *AeronCluster) failAuthentication(err error) {
+	if ac.IsClosed() {
+		return
+	}
+	state, attempts := ac.state, ac.authenticationOfferAttempts
+	ac.resetAuthentication()
+	ac.nextRetryConnectTime = 0
+	ac.state = clientClosed
+	logger.Sugar().Warnw("authentication failed", "state", state, "attempts", attempts, "reason", err.Error())
+	ac.egressListener.OnError(ac, err.Error())
+}
+
+func (ac *AeronCluster) onChallenge(buffer *atomic.Buffer, offset, length int32, version, blockLength uint16) {
+	if !ac.authenticationDeadline.IsZero() && !ac.authenticationTime().Before(ac.authenticationDeadline) {
+		ac.failAuthentication(errors.New("authentication handshake deadline exceeded"))
+		return
+	}
+	// Check the variable field before generated Decode, which allocates its declared length.
+	challenge := codecs.Challenge{}
+	fixedLength := int32(blockLength)
+	if blockLength < challenge.SbeBlockLength() ||
+		(blockLength > challenge.SbeBlockLength() && version <= challenge.SbeSchemaVersion()) ||
+		length < fixedLength+4 {
+		ac.failAuthentication(errors.New("malformed challenge block"))
+		return
+	}
+	challengeLength := uint32(buffer.GetInt32(offset + fixedLength))
+	if challengeLength > MaxCredentialsLength {
+		ac.failAuthentication(errors.New("challenge length exceeds maximum"))
+		return
+	}
+	if int64(challengeLength) != int64(length-fixedLength-4) {
+		ac.failAuthentication(errors.New("malformed challenge length"))
+		return
+	}
+	reader := bytes.NewReader(buffer.GetBytesArray(offset, length))
+	if err := challenge.Decode(ac.marshaller, reader, version, blockLength, true); err != nil {
+		ac.failAuthentication(errors.New("malformed challenge"))
+		return
+	}
+	if ac.state != clientAwaitConnectReply {
+		ac.failAuthentication(errors.New("challenge received in invalid authentication state"))
+		return
+	}
+	if challenge.CorrelationId != ac.correlationId {
+		ac.failAuthentication(errors.New("challenge correlation does not match pending request"))
+		return
+	}
+	if challenge.ClusterSessionId == cluster.NullValue ||
+		(ac.clusterSessionId != cluster.NullValue && challenge.ClusterSessionId != ac.clusterSessionId) {
+		ac.failAuthentication(errors.New("challenge session does not match pending session"))
+		return
+	}
+	supplier := ac.opts.CredentialsSupplier
+	if supplier == nil {
+		supplier = NullCredentialsSupplier{}
+	}
+	if ac.supplyingCredentials {
+		ac.failAuthentication(errors.New("credentials supplier reentered challenge preparation"))
+		return
+	}
+	before := ac.supplierCallbackState()
+	ac.supplyingCredentials = true
+	credentials, err := supplier.OnChallenge(challenge.EncodedChallenge)
+	ac.supplyingCredentials = false
+	if ac.IsClosed() {
+		return
+	}
+	if ac.supplierCallbackState() != before {
+		ac.failAuthentication(errors.New("authentication changed during challenge credentials supplier callback"))
+		return
+	}
+	if err != nil {
+		ac.failAuthentication(errors.New("failed to supply challenge response credentials"))
+		return
+	}
+	if len(credentials) > MaxCredentialsLength {
+		ac.failAuthentication(errors.New("challenge response credentials length exceeds maximum"))
+		return
+	}
+	response := codecs.ChallengeResponse{
+		CorrelationId:      ac.nextCorrelationID(),
+		ClusterSessionId:   challenge.ClusterSessionId,
+		EncodedCredentials: append([]byte(nil), credentials...),
+	}
+	header := codecs.MessageHeader{
+		BlockLength: response.SbeBlockLength(),
+		TemplateId:  response.SbeTemplateId(),
+		SchemaId:    response.SbeSchemaId(),
+		Version:     response.SbeSchemaVersion(),
+	}
+	writer := new(bytes.Buffer)
+	if err := header.Encode(ac.marshaller, writer); err != nil {
+		ac.failAuthentication(errors.New("failed to encode challenge response header"))
+		return
+	}
+	if err := response.Encode(ac.marshaller, writer, true); err != nil {
+		ac.failAuthentication(errors.New("failed to encode challenge response"))
+		return
+	}
+	ac.beginAuthenticationMessage()
+	ac.clusterSessionId = response.ClusterSessionId
+	ac.correlationId = response.CorrelationId
+	ac.challengeResponseBuffer = atomic.MakeBuffer(writer.Bytes())
+	ac.state = clientAwaitChallengeResponseOffer
+}
+
+func (ac *AeronCluster) offerChallengeResponse() int {
+	if err := ac.offerAuthentication(ac.challengeResponseBuffer, ac.challengeOffer, "challenge response"); err != nil {
+		return 0
+	}
+	ac.challengeResponseBuffer = nil
+	ac.state = clientAwaitConnectReply
+	return 1
 }
 
 func (ac *AeronCluster) onNewLeaderEvent(buffer *atomic.Buffer, offset, length int32, version, blockLength uint16) {
@@ -590,6 +820,9 @@ func (ac *AeronCluster) onSessionEvent(buffer *atomic.Buffer, offset, length int
 	} else if ac.state == clientAwaitConnectReply && e.CorrelationId == ac.correlationId {
 		switch e.Code {
 		case codecs.EventCode.OK:
+			ac.authenticationDeadline = time.Time{}
+			ac.authenticationOfferAttempts = 0
+			ac.nextAuthenticationOfferTime = time.Time{}
 			ac.leadershipTermId = e.LeadershipTermId
 			ac.leaderMemberId = e.LeaderMemberId
 			ac.clusterSessionId = e.ClusterSessionId
@@ -601,19 +834,22 @@ func (ac *AeronCluster) onSessionEvent(buffer *atomic.Buffer, offset, length int
 			ac.closeNonLeaderPublications()
 			ac.egressListener.OnConnect(ac)
 		case codecs.EventCode.REDIRECT:
+			ac.resetAuthenticationMessage()
 			logger.Infof("got redirect - leaderTermId=%d leaderMemberId=%d", e.LeadershipTermId, e.LeaderMemberId)
 			ac.leaderMemberId = e.LeaderMemberId
 			ac.updateMemberEndpoints(string(e.Detail))
 			ac.closeNonLeaderPublications()
 			ac.state = clientAwaitPublicationConnected
 		case codecs.EventCode.ERROR:
-			ac.egressListener.OnError(ac, string(e.Detail))
+			ac.resetAuthentication()
 			ac.state = clientDisconnected
 			ac.nextRetryConnectTime = time.Now().UnixMilli() + (5 * time.Second).Milliseconds()
+			ac.egressListener.OnError(ac, string(e.Detail))
 		case codecs.EventCode.AUTHENTICATION_REJECTED:
-			ac.egressListener.OnError(ac, fmt.Sprintf("authentication rejected (%s)", string(e.Detail)))
+			ac.resetAuthentication()
 			ac.state = clientDisconnected
 			ac.nextRetryConnectTime = time.Now().UnixMilli() + time.Minute.Milliseconds()
+			ac.egressListener.OnError(ac, fmt.Sprintf("authentication rejected (%s)", string(e.Detail)))
 		}
 	} else if ac.hasSession() && e.ClusterSessionId == ac.clusterSessionId {
 		if e.Code == codecs.EventCode.CLOSED {
