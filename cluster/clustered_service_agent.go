@@ -64,6 +64,7 @@ type ClusteredServiceAgent struct {
 	role                     Role
 	service                  ClusteredService
 	sessions                 map[int64]ClientSession
+	newSnapshotSession       func(int64, int32, string, []byte, *ClusteredServiceAgent) (*containerClientSession, error)
 	commitPosition           *counters.ReadableCounter
 	sessionMsgHdrBuffer      *atomic.Buffer
 }
@@ -268,9 +269,16 @@ func (agent *ClusteredServiceAgent) loadSnapshot(recordingId int64) error {
 	defer closeSubscription(subscription)
 
 	img := agent.awaitImage(int32(replaySessionId), subscription)
+	return agent.replaySnapshot(img)
+}
+
+func (agent *ClusteredServiceAgent) replaySnapshot(img aeron.Image) error {
 	loader := newSnapshotLoader(agent, img)
 	for !loader.isDone {
 		agent.opts.IdleStrategy.Idle(loader.poll())
+	}
+	if loader.err != nil {
+		return loader.err
 	}
 	if util.SemanticVersionMajor(uint32(agent.opts.AppVersion)) != util.SemanticVersionMajor(uint32(loader.appVersion)) {
 		panic(fmt.Errorf("incompatible app version: %v snapshot=%v",
@@ -284,6 +292,17 @@ func (agent *ClusteredServiceAgent) loadSnapshot(recordingId int64) error {
 
 func (agent *ClusteredServiceAgent) addSessionFromSnapshot(session *containerClientSession) {
 	agent.sessions[session.id] = session
+}
+
+func (agent *ClusteredServiceAgent) ForEachClientSession(visit func(ClientSession) bool) {
+	if visit == nil {
+		return
+	}
+	for _, session := range agent.sessions {
+		if !visit(session) {
+			return
+		}
+	}
 }
 
 func (agent *ClusteredServiceAgent) checkForClockTick() bool {

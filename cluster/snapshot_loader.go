@@ -31,10 +31,15 @@ type snapshotLoader struct {
 	appVersion int32
 	timeUnit   codecs.ClusterTimeUnitEnum
 	err        error
+	newSession func(int64, int32, string, []byte, *ClusteredServiceAgent) (*containerClientSession, error)
 }
 
 func newSnapshotLoader(agent *ClusteredServiceAgent, img aeron.Image) *snapshotLoader {
-	return &snapshotLoader{agent: agent, img: img, marshaller: codecs.NewSbeGoMarshaller()}
+	newSession := agent.newSnapshotSession
+	if newSession == nil {
+		newSession = newContainerClientSession
+	}
+	return &snapshotLoader{agent: agent, img: img, marshaller: codecs.NewSbeGoMarshaller(), newSession: newSession}
 }
 
 func (loader *snapshotLoader) poll() int {
@@ -103,7 +108,7 @@ func (loader *snapshotLoader) onFragment(
 			loader.err = err
 			loader.isDone = true
 		} else {
-			container, err := newContainerClientSession(
+			container, err := loader.newSession(
 				s.ClusterSessionId, s.ResponseStreamId, string(s.ResponseChannel), s.EncodedPrincipal, loader.agent)
 			if err == nil {
 				loader.agent.addSessionFromSnapshot(container)

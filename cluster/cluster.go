@@ -7,6 +7,12 @@ import (
 )
 
 type Cluster interface {
+	// ForEachClientSession visits the client sessions known to the service
+	// container, including sessions restored from a container snapshot before
+	// ClusteredService.OnStart. It is a cold-path view for service callbacks;
+	// callers must not retain or mutate sessions while iterating. Iteration
+	// stops when visit returns false. No iteration order is guaranteed.
+	ForEachClientSession(visit func(ClientSession) bool)
 
 	// LogPosition returns the position the log has reached in bytes as of the current message
 	LogPosition() int64
