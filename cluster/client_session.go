@@ -27,11 +27,10 @@ type ClientSession interface {
 	ResponseStreamId() int32
 	ResponseChannel() string
 	EncodedPrincipal() []byte
+	// Close requests closure using the same bounded path as Cluster.CloseClientSession.
 	Close()
-	// TODO: the other close methods are not part of interface.
-	// I don't understand the closing bool implementation and why it is needed
-	// Leaving out for now unless it is really important
-	// IsClosing() bool
+	// IsClosing reports whether a close request has been sent successfully.
+	IsClosing() bool
 	Offer(*atomic.Buffer, int32, int32, term.ReservedValueSupplier) int64
 	// TryClaim(...)
 }
@@ -43,6 +42,7 @@ type containerClientSession struct {
 	encodedPrincipal []byte
 	agent            *ClusteredServiceAgent
 	response         *aeron.Publication
+	isClosing        bool
 }
 
 func newContainerClientSession(
@@ -82,9 +82,13 @@ func (s *containerClientSession) EncodedPrincipal() []byte {
 	return s.encodedPrincipal
 }
 
+func (s *containerClientSession) IsClosing() bool {
+	return s.isClosing
+}
+
 func (s *containerClientSession) Close() {
 	if _, ok := s.agent.getClientSession(s.id); ok {
-		s.agent.closeClientSession(s.id)
+		s.agent.CloseClientSession(s.id)
 	}
 }
 

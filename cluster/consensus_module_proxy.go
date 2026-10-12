@@ -21,6 +21,8 @@ type consensusModuleProxy struct {
 	rangeChecking bool
 	publication   *aeron.Publication
 	buffer        *atomic.Buffer
+	// Optional override confined to close requests; normal offers stay concrete.
+	closeOffer func(*atomic.Buffer, int32, int32) int64
 }
 
 func newConsensusModuleProxy(
@@ -64,7 +66,7 @@ func (proxy *consensusModuleProxy) serviceAckRequest(
 
 func (proxy *consensusModuleProxy) closeSessionRequest(
 	clusterSessionId int64,
-) {
+) bool {
 	// Create a packet and send it
 	bytes, err := codecs.CloseSessionRequestPacket(
 		proxy.marshaller,
@@ -74,7 +76,22 @@ func (proxy *consensusModuleProxy) closeSessionRequest(
 	if err != nil {
 		panic(err)
 	}
-	proxy.send(bytes)
+	buffer := atomic.MakeBuffer(bytes)
+	for i := 0; i < 3; i++ {
+		var result int64
+		if proxy.closeOffer != nil {
+			result = proxy.closeOffer(buffer, 0, buffer.Capacity())
+		} else {
+			result = proxy.publication.Offer(buffer, 0, buffer.Capacity(), nil)
+		}
+		if result >= 0 {
+			return true
+		}
+		if result != aeron.BackPressured && result != aeron.AdminAction {
+			panic(fmt.Sprintf("offer failed, result=%d", result))
+		}
+	}
+	return false
 }
 
 func (proxy *consensusModuleProxy) scheduleTimer(correlationId int64, deadline int64) bool {

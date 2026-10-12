@@ -1,12 +1,25 @@
 package cluster
 
 import (
+	"errors"
+
 	"github.com/lirm/aeron-go/aeron/atomic"
 	"github.com/lirm/aeron-go/aeron/idlestrategy"
 	"github.com/lirm/aeron-go/cluster/codecs"
 )
 
+// ErrUnknownClientSession indicates that the service container has no session with the requested ID.
+var ErrUnknownClientSession = errors.New("unknown client session")
+
 type Cluster interface {
+	// CloseClientSession requests asynchronous closure of a known session. It returns
+	// true when sent or already closing, false after three back-pressured or admin
+	// action offers, and ErrUnknownClientSession for an unknown ID. Permanent
+	// publication failures panic, as with the other consensus module requests.
+	// Call from the service agent thread; a successful request leaves the session
+	// visible until its sequenced close event arrives.
+	CloseClientSession(id int64) (bool, error)
+
 	// ForEachClientSession visits the client sessions known to the service
 	// container, including sessions restored from a container snapshot before
 	// ClusteredService.OnStart. It is a cold-path view for service callbacks;

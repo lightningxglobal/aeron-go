@@ -428,8 +428,17 @@ func (agent *ClusteredServiceAgent) joinActiveLog(event *activeLogEvent) error {
 	agent.memberId = event.memberId
 	agent.markFile.flyweight.MemberId.Set(agent.memberId)
 
-	agent.setRole(event.role)
+	agent.onActiveLogJoined(event.role)
 	return nil
+}
+
+func (agent *ClusteredServiceAgent) onActiveLogJoined(role Role) {
+	if role == Leader {
+		for _, session := range agent.sessions {
+			session.(*containerClientSession).isClosing = false
+		}
+	}
+	agent.setRole(role)
 }
 
 func (agent *ClusteredServiceAgent) closeLog() {
@@ -691,13 +700,19 @@ func (agent *ClusteredServiceAgent) getClientSession(id int64) (ClientSession, b
 	return session, ok
 }
 
-func (agent *ClusteredServiceAgent) closeClientSession(id int64) {
-	if _, ok := agent.sessions[id]; ok {
-		// TODO: check if session already closed
-		agent.proxy.closeSessionRequest(id)
-	} else {
-		logger.Errorf("closeClientSession: unknown session id=%d", id)
+func (agent *ClusteredServiceAgent) CloseClientSession(id int64) (bool, error) {
+	session, ok := agent.sessions[id]
+	if !ok {
+		return false, fmt.Errorf("%w: %d", ErrUnknownClientSession, id)
 	}
+	if session.IsClosing() {
+		return true, nil
+	}
+	if agent.proxy.closeSessionRequest(id) {
+		session.(*containerClientSession).isClosing = true
+		return true, nil
+	}
+	return false, nil
 }
 
 func closeArchive(arch *archive.Archive) {
