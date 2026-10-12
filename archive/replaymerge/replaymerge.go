@@ -34,13 +34,14 @@ const (
 	StateReplay
 	StateCatchup
 	StateAttemptLiveJoin
+	StateStopReplay
 	StateMerged
 	StateFailed
 	StateClosed
 )
 
 func (s State) String() string {
-	return [...]string{"ResolveReplayPort", "GetRecordingPosition", "Replay", "Catchup", "AttemptLiveJoin", "Merged", "Failed", "Closed"}[s]
+	return [...]string{"ResolveReplayPort", "GetRecordingPosition", "Replay", "Catchup", "AttemptLiveJoin", "StopReplay", "Merged", "Failed", "Closed"}[s]
 }
 
 // ReplayMerge replays a recorded stream from a starting position and merge with live stream for a full history of a stream.
@@ -66,6 +67,8 @@ type ReplayMerge struct {
 	timeOfLastProgressMs   int64
 	isLiveAdded            bool
 	isReplayActive         bool
+	isReplayStopRequested  bool
+	isReplayStopConfirmed  bool
 	state                  State
 	image                  aeron.Image
 
@@ -165,8 +168,8 @@ func (rm *ReplayMerge) Close() {
 				rm.subscription.RemoveDestination(rm.replayDestination)
 			}
 
-			if rm.isReplayActive && rm.archive.Proxy.Publication.IsConnected() {
-				rm.stopReplay()
+			if rm.isReplayActive && !rm.isReplayStopRequested && rm.archive.Proxy.Publication.IsConnected() {
+				rm.requestStopReplay()
 			}
 		}
 
@@ -235,6 +238,16 @@ func (rm *ReplayMerge) DoWork() (workCount int, err error) {
 			rm.setState(StateFailed)
 			return
 		}
+	case StateStopReplay:
+		workCount, err = rm.stopReplay(nowMs)
+		if err != nil {
+			rm.setState(StateFailed)
+			return
+		}
+		if err = rm.checkProgress(nowMs); err != nil {
+			rm.setState(StateFailed)
+			return
+		}
 	}
 	return
 }
@@ -257,6 +270,13 @@ func (rm *ReplayMerge) Poll(fragmentHandler term.FragmentHandler, fragmentLimit 
 // IsMerged returns if the live stream merged and the replay stopped?
 func (rm *ReplayMerge) IsMerged() bool {
 	return rm.state == StateMerged
+}
+
+// MergePosition returns the recording position the Image had to cover before
+// the replay transport could be stopped. It is aeron.NullValue until the
+// Archive has supplied a target position.
+func (rm *ReplayMerge) MergePosition() int64 {
+	return rm.nextTargetPosition
 }
 
 // HasFailed returns if the replay merge failed due to an error?
@@ -428,10 +448,9 @@ func (rm *ReplayMerge) attemptLiveJoin(nowMs int64) (workCount int, err error) {
 					rm.isLiveAdded = true
 				} else if rm.shouldStopAndRemoveReplay(position) {
 					rm.subscription.RemoveDestination(rm.replayDestination)
-					rm.stopReplay()
 					rm.timeOfLastProgressMs = nowMs
 					rm.positionOfLastProgress = position
-					nextState = StateMerged
+					nextState = StateStopReplay
 				}
 			}
 
@@ -444,11 +463,45 @@ func (rm *ReplayMerge) attemptLiveJoin(nowMs int64) (workCount int, err error) {
 	return
 }
 
-func (rm *ReplayMerge) stopReplay() {
-	correlationId := rm.archive.Aeron().NextCorrelationID()
-	if rm.archive.Proxy.StopReplayRequest(correlationId, rm.replaySessionId) == nil {
-		rm.isReplayActive = false
+func (rm *ReplayMerge) stopReplay(nowMs int64) (workCount int, err error) {
+	if rm.isReplayStopConfirmed {
+		if rm.image == nil || rm.image.ActiveTransportCount() < 2 {
+			rm.setState(StateMerged)
+			workCount++
+		}
+		return
 	}
+	if !rm.isReplayStopRequested {
+		if rm.requestStopReplay() {
+			rm.timeOfLastProgressMs = nowMs
+			workCount++
+		}
+		return
+	}
+
+	var success bool
+	success, err = rm.pollForResponse()
+	if err != nil {
+		return
+	}
+	if success {
+		rm.isReplayActive = false
+		rm.isReplayStopConfirmed = true
+		rm.activeCorrelationId = aeron.NullValue
+		rm.timeOfLastProgressMs = nowMs
+		workCount++
+	}
+	return
+}
+
+func (rm *ReplayMerge) requestStopReplay() bool {
+	correlationId := rm.archive.Aeron().NextCorrelationID()
+	if rm.archive.Proxy.StopReplayRequest(correlationId, rm.replaySessionId) != nil {
+		return false
+	}
+	rm.activeCorrelationId = correlationId
+	rm.isReplayStopRequested = true
+	return true
 }
 
 func (rm *ReplayMerge) setState(newState State) {
