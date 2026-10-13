@@ -47,8 +47,6 @@ func TestMakeAtomicBuffer(t *testing.T) {
 	b = MakeBuffer(unsafe.Pointer(&arr[0]), 64)
 	t.Logf("buf: %v", b)
 
-	b = MakeBuffer(uintptr(unsafe.Pointer(&arr[0])), 64)
-	t.Logf("buf: %v", b)
 }
 
 func TestInit(t *testing.T) {
@@ -58,7 +56,7 @@ func TestInit(t *testing.T) {
 	bytes := make([]byte, 32)
 	bufLen := int32(len(bytes))
 
-	buffer.Wrap(unsafe.Pointer(&bytes), bufLen)
+	buffer.Wrap(unsafe.Pointer(&bytes[0]), bufLen)
 	assert.Equal(t, bufLen, buffer.Capacity())
 }
 
@@ -86,9 +84,9 @@ func TestPutInt64Ordered(t *testing.T) {
 	buffer = MakeBuffer(make([]byte, 32), 32)
 	buffer.Fill(0)
 
-	buffer.PutInt64Ordered(1, 31415)
-	assert.Equal(t, int64(31415), buffer.GetInt64Volatile(1))
-	assert.NotEqual(t, int64(31415), buffer.GetInt64Volatile(2))
+	buffer.PutInt64Ordered(8, 31415)
+	assert.Equal(t, int64(31415), buffer.GetInt64Volatile(8))
+	assert.NotEqual(t, int64(31415), buffer.GetInt64Volatile(16))
 	assert.NotEqual(t, int64(31415), buffer.GetInt64Volatile(0))
 }
 
@@ -99,17 +97,17 @@ func TestWrap(t *testing.T) {
 	buffer.Fill(0)
 	t.Logf("buf: %v", buffer)
 
-	buffer.PutInt64Ordered(1, 31415)
-	assert.Equal(t, int64(31415), buffer.GetInt64Volatile(1))
-	assert.NotEqual(t, int64(31415), buffer.GetInt64Volatile(2))
+	buffer.PutInt64Ordered(8, 31415)
+	assert.Equal(t, int64(31415), buffer.GetInt64Volatile(8))
+	assert.NotEqual(t, int64(31415), buffer.GetInt64Volatile(16))
 	assert.NotEqual(t, int64(31415), buffer.GetInt64Volatile(0))
 
-	newPtr := unsafe.Pointer(uintptr(ptr) + uintptr(1))
+	newPtr := unsafe.Pointer(uintptr(ptr) + uintptr(8))
 	t.Logf("Old pointer: %v; new pointer: %v", ptr, newPtr)
-	var newLen int32 = 31
+	var newLen int32 = 24
 	buffer.Wrap(newPtr, newLen)
 	assert.Equal(t, newLen, buffer.Capacity())
 
-	assert.NotEqual(t, int64(31415), buffer.GetInt64Volatile(1))
+	assert.NotEqual(t, int64(31415), buffer.GetInt64Volatile(8))
 	assert.Equal(t, int64(31415), buffer.GetInt64Volatile(0))
 }

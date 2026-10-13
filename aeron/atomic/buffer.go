@@ -18,8 +18,7 @@ package atomic
 
 import (
 	"bytes"
-	"fmt"
-	"log"
+	"errors"
 	"reflect"
 	"sync/atomic"
 	"unsafe"
@@ -34,7 +33,14 @@ type Buffer struct {
 	length    int32
 }
 
+var (
+	ErrInvalidRegion    = errors.New("atomic buffer region is invalid")
+	ErrInvalidAlignment = errors.New("atomic buffer alignment is invalid")
+	ErrUnaligned        = errors.New("atomic buffer address is unaligned")
+)
+
 // MakeBuffer takes a variety of argument options and returns a new atomic.Buffer to the best of its ability
+//
 //	Options for calling
 //		MakeAtomicBuffer(Pointer)
 //		MakeAtomicBuffer([]byte)
@@ -53,7 +59,9 @@ func MakeBuffer(args ...interface{}) *Buffer {
 
 		case reflect.TypeOf(([]uint8)(nil)):
 			arr := ([]byte)(args[0].([]uint8))
-			bufPtr = unsafe.Pointer(&arr[0])
+			if len(arr) > 0 {
+				bufPtr = unsafe.Pointer(&arr[0])
+			}
 			bufLen = int32(len(arr))
 		}
 	case 2:
@@ -66,15 +74,14 @@ func MakeBuffer(args ...interface{}) *Buffer {
 
 		// pointer
 		switch reflect.TypeOf(args[0]) {
-		case reflect.TypeOf(uintptr(0)):
-			bufPtr = unsafe.Pointer(args[0].(uintptr))
-
 		case reflect.TypeOf(unsafe.Pointer(nil)):
 			bufPtr = unsafe.Pointer(args[0].(unsafe.Pointer))
 
 		case reflect.TypeOf(([]uint8)(nil)):
 			arr := ([]byte)(args[0].([]uint8))
-			bufPtr = unsafe.Pointer(&arr[0])
+			if len(arr) > 0 {
+				bufPtr = unsafe.Pointer(&arr[0])
+			}
 		}
 	case 3:
 		// wrap with offset and length
@@ -85,6 +92,7 @@ func MakeBuffer(args ...interface{}) *Buffer {
 }
 
 // Wrap raw memory with this buffer instance
+//
 //go:norace
 func (buf *Buffer) Wrap(buffer unsafe.Pointer, length int32) *Buffer {
 	buf.bufferPtr = buffer
@@ -93,12 +101,14 @@ func (buf *Buffer) Wrap(buffer unsafe.Pointer, length int32) *Buffer {
 }
 
 // Ptr will return the raw memory pointer for the underlying buffer
+//
 //go:norace
 func (buf *Buffer) Ptr() unsafe.Pointer {
 	return buf.bufferPtr
 }
 
 // Capacity of the buffer, which is used for bound checking
+//
 //go:norace
 func (buf *Buffer) Capacity() int32 {
 	return buf.length
@@ -106,6 +116,7 @@ func (buf *Buffer) Capacity() int32 {
 
 // Fill the buffer with the value of the argument byte. Generally used for initialization,
 // since it's somewhat expensive.
+//
 //go:norace
 func (buf *Buffer) Fill(b uint8) {
 	if buf.length == 0 {
@@ -135,7 +146,6 @@ func (buf *Buffer) GetUInt16(offset int32) uint16 {
 	return *(*uint16)(uptr)
 }
 
-//go:norace
 func (buf *Buffer) GetInt32(offset int32) int32 {
 	BoundsCheck(offset, 4, buf.length)
 
@@ -144,7 +154,6 @@ func (buf *Buffer) GetInt32(offset int32) int32 {
 	return *(*int32)(uptr)
 }
 
-//go:norace
 func (buf *Buffer) GetInt64(offset int32) int64 {
 	BoundsCheck(offset, 8, buf.length)
 
@@ -180,7 +189,6 @@ func (buf *Buffer) PutUInt16(offset int32, value uint16) {
 	*(*uint16)(uptr) = value
 }
 
-//go:norace
 func (buf *Buffer) PutInt32(offset int32, value int32) {
 	BoundsCheck(offset, 4, buf.length)
 
@@ -189,7 +197,6 @@ func (buf *Buffer) PutInt32(offset int32, value int32) {
 	*(*int32)(uptr) = value
 }
 
-//go:norace
 func (buf *Buffer) PutInt64(offset int32, value int64) {
 	BoundsCheck(offset, 8, buf.length)
 
@@ -198,7 +205,6 @@ func (buf *Buffer) PutInt64(offset int32, value int64) {
 	*(*int64)(uptr) = value
 }
 
-//go:norace
 func (buf *Buffer) GetAndAddInt64(offset int32, delta int64) int64 {
 	BoundsCheck(offset, 8, buf.length)
 
@@ -208,7 +214,6 @@ func (buf *Buffer) GetAndAddInt64(offset int32, delta int64) int64 {
 	return int64(newVal) - delta
 }
 
-//go:norace
 func (buf *Buffer) GetInt32Volatile(offset int32) int32 {
 	BoundsCheck(offset, 4, buf.length)
 
@@ -218,7 +223,6 @@ func (buf *Buffer) GetInt32Volatile(offset int32) int32 {
 	return int32(cur)
 }
 
-//go:norace
 func (buf *Buffer) GetInt64Volatile(offset int32) int64 {
 	BoundsCheck(offset, 8, buf.length)
 
@@ -228,7 +232,6 @@ func (buf *Buffer) GetInt64Volatile(offset int32) int64 {
 	return int64(cur)
 }
 
-//go:norace
 func (buf *Buffer) PutInt64Ordered(offset int32, value int64) {
 	BoundsCheck(offset, 8, buf.length)
 
@@ -236,7 +239,6 @@ func (buf *Buffer) PutInt64Ordered(offset int32, value int64) {
 	atomic.StoreInt64((*int64)(uptr), value)
 }
 
-//go:norace
 func (buf *Buffer) PutInt32Ordered(offset int32, value int32) {
 	BoundsCheck(offset, 4, buf.length)
 
@@ -268,7 +270,6 @@ func (buf *Buffer) CompareAndSetInt32(offset int32, expectedValue, updateValue i
 	return atomic.CompareAndSwapInt32((*int32)(uptr), expectedValue, updateValue)
 }
 
-//go:norace
 func (buf *Buffer) PutBytes(index int32, srcBuffer *Buffer, srcint32 int32, length int32) {
 	BoundsCheck(index, length, buf.length)
 	BoundsCheck(srcint32, length, srcBuffer.length)
@@ -289,7 +290,6 @@ func (buf *Buffer) GetBytesArray(offset int32, length int32) []byte {
 	return bArr
 }
 
-//go:norace
 func (buf *Buffer) GetBytes(offset int32, b []byte) {
 	length := len(b)
 	BoundsCheck(offset, int32(length), buf.length)
@@ -302,6 +302,7 @@ func (buf *Buffer) GetBytes(offset int32, b []byte) {
 
 // WriteBytes writes data from offset and length to the given dest buffer. This will
 // grow the buffer as needed.
+//
 //go:norace
 func (buf *Buffer) WriteBytes(dest *bytes.Buffer, offset int32, length int32) {
 	BoundsCheck(offset, length, buf.length)
@@ -323,11 +324,34 @@ func (buf *Buffer) PutBytesArray(index int32, arr *[]byte, srcint32 int32, lengt
 	util.Memcpy(uintptr(buf.bufferPtr)+uintptr(index), uintptr(unsafe.Pointer(&bArr[0]))+uintptr(srcint32), length)
 }
 
-// BoundsCheck is helper function to make sure buffer writes and reads to
-// not go out of bounds on stated buffer capacity
-//go:norace
+// ValidateRegion verifies that a region is contained by capacity without
+// overflowing while calculating its end.
+func ValidateRegion(index int32, length int32, capacity int32) error {
+	if index < 0 || length < 0 || index > capacity || length > capacity-index {
+		return ErrInvalidRegion
+	}
+	return nil
+}
+
+// ValidateAlignment verifies the requested power-of-two alignment against
+// the backing address plus offset.
+func (buf *Buffer) ValidateAlignment(offset int32, alignment int32) error {
+	if alignment <= 0 || alignment&(alignment-1) != 0 {
+		return ErrInvalidAlignment
+	}
+	if buf == nil || ValidateRegion(offset, 0, buf.length) != nil {
+		return ErrInvalidRegion
+	}
+	if buf.bufferPtr == nil || (uintptr(buf.bufferPtr)+uintptr(offset))&uintptr(alignment-1) != 0 {
+		return ErrUnaligned
+	}
+	return nil
+}
+
+// BoundsCheck is helper function to make sure buffer writes and reads do
+// not go out of bounds on stated buffer capacity.
 func BoundsCheck(index int32, length int32, myLength int32) {
-	if (index + length) > myLength {
-		log.Fatal(fmt.Sprintf("Out of Bounds. int32: %d + %d Capacity: %d", index, length, myLength))
+	if err := ValidateRegion(index, length, myLength); err != nil {
+		panic(err)
 	}
 }
