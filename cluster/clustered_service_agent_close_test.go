@@ -188,7 +188,7 @@ func TestCloseClientSessionCanRetryAfterLeaderLogJoin(t *testing.T) {
 			t.Fatalf("follower join callback: role = %v, closing = %v; want flag preserved", role, session.IsClosing())
 		}
 	}
-	agent.onActiveLogJoined(Follower)
+	agent.onActiveLogJoined(Follower, false)
 	if closed, err := agent.CloseClientSession(42); !closed || err != nil || !session.IsClosing() || *attempts != 1 {
 		t.Fatalf("close after follower join = (%v, %v), closing = %v, offers = %d; want no resend", closed, err, session.IsClosing(), *attempts)
 	}
@@ -198,7 +198,7 @@ func TestCloseClientSessionCanRetryAfterLeaderLogJoin(t *testing.T) {
 			t.Fatalf("leader join callback: role = %v, closing = %v; want reset before callback", role, session.IsClosing())
 		}
 	}
-	agent.onActiveLogJoined(Leader)
+	agent.onActiveLogJoined(Leader, false)
 	if session.IsClosing() {
 		t.Fatal("leader log join preserved closing flag")
 	}
@@ -226,7 +226,7 @@ func TestCloseClientSessionLeaderLogRejoinResetsAllLiveSessions(t *testing.T) {
 		t.Fatal("sequenced close retained removed session")
 	}
 
-	agent.onActiveLogJoined(Leader)
+	agent.onActiveLogJoined(Leader, false)
 	if first.IsClosing() || restored.IsClosing() {
 		t.Fatalf("same-role leader rejoin: closing first = %v, restored = %v; want all live sessions reset", first.IsClosing(), restored.IsClosing())
 	}

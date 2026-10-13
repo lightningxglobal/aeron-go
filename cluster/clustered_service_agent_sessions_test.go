@@ -97,27 +97,27 @@ func TestClusteredServiceAgentRoleLifecycleManagesSessionPublications(t *testing
 		agent.sessions[id] = session
 	}
 
-	if err := agent.onActiveLogJoined(Leader); err != nil {
+	if err := agent.onActiveLogJoined(Leader, false); err != nil {
 		t.Fatalf("leader activation: %v", err)
 	}
-	if err := agent.onActiveLogJoined(Leader); err != nil {
+	if err := agent.onActiveLogJoined(Leader, false); err != nil {
 		t.Fatalf("repeated leader activation: %v", err)
 	}
 	if adds != 2 || closes != 0 {
 		t.Fatalf("leader activation: adds = %d, closes = %d; want 2, 0", adds, closes)
 	}
 
-	if err := agent.onActiveLogJoined(Follower); err != nil {
+	if err := agent.onActiveLogJoined(Follower, false); err != nil {
 		t.Fatalf("demotion: %v", err)
 	}
-	if err := agent.onActiveLogJoined(Follower); err != nil {
+	if err := agent.onActiveLogJoined(Follower, false); err != nil {
 		t.Fatalf("repeated demotion: %v", err)
 	}
 	if adds != 2 || closes != 2 {
 		t.Fatalf("demotion: adds = %d, closes = %d; want 2, 2", adds, closes)
 	}
 
-	if err := agent.onActiveLogJoined(Leader); err != nil {
+	if err := agent.onActiveLogJoined(Leader, false); err != nil {
 		t.Fatalf("leader reactivation: %v", err)
 	}
 	if adds != 4 || closes != 2 {

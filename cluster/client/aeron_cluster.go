@@ -276,11 +276,9 @@ func (ac *AeronCluster) failLeaderTransition(err error) {
 	if ac.IsClosed() {
 		return
 	}
-	state := ac.state
-	ac.closeLeaderPublication()
-	ac.state = clientClosed
-	ac.awaitTimeoutTime = 0
-	ac.nextRetryConnectTime = 0
+	state, sessionID := ac.state, ac.clusterSessionId
+	ac.CloseLocal()
+	ac.clusterSessionId = sessionID
 	logger.Sugar().Warnw("leader transition failed", "state", state, "reason", err.Error())
 	ac.egressListener.OnDisconnect(ac, err.Error())
 	ac.egressListener.OnError(ac, err.Error())

@@ -58,6 +58,9 @@ func (loader *snapshotLoader) poll() int {
 	if err := loader.fragmentAssembler.Err(); err != nil {
 		loader.err = err
 		loader.isDone = true
+	} else if fragmentsRead == 0 && !loader.isDone && (loader.img.IsClosed() || loader.img.IsEndOfStream()) {
+		loader.err = fmt.Errorf("snapshot ended unexpectedly: sessionId=%d", loader.img.SessionID())
+		loader.isDone = true
 	}
 	return fragmentsRead
 }

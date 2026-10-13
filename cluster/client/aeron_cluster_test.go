@@ -54,7 +54,7 @@ func newLeaderTransitionTestClient(t *testing.T) (*AeronCluster, *leaderTransiti
 	ac.leaderMemberId = 1
 	ac.ingressPub = newConnectTestPublication(t)
 	ac.memberByIdMap[1] = &memberIngress{memberId: 1, endpoint: "old", publication: ac.ingressPub}
-	ac.egressSub = aeron.NewSubscription(nil, "aeron:ipc", 1, 102, -1, nil, nil)
+	ac.egressSub, _, _, _, _ = newLeaderTransitionTestImages(t)
 	return ac, listener, supplier
 }
 

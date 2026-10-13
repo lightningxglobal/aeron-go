@@ -581,7 +581,7 @@ func (agent *ClusteredServiceAgent) joinActiveLog(event *activeLogEvent) (err er
 	agent.memberId = event.memberId
 	agent.markFile.flyweight.MemberId.Set(agent.memberId)
 
-	if err = agent.onActiveLogJoined(event.role); err != nil {
+	if err = agent.onActiveLogJoined(event.role, event.isStartup); err != nil {
 		return err
 	}
 	agent.completeActiveLogJoin(event.logSessionId)
@@ -614,12 +614,14 @@ func imageJoinPosition(img aeron.Image) (int64, bool) {
 	return joined.JoinPosition(), true
 }
 
-func (agent *ClusteredServiceAgent) onActiveLogJoined(role Role) error {
+func (agent *ClusteredServiceAgent) onActiveLogJoined(role Role, isStartup bool) error {
 	if role == Leader {
 		for _, session := range agent.sessions {
 			container := session.(*containerClientSession)
-			if err := container.connect(agent.aeronClient); err != nil {
-				return err
+			if !isStartup {
+				if err := container.connect(agent.aeronClient); err != nil {
+					return err
+				}
 			}
 			container.isClosing = false
 		}
