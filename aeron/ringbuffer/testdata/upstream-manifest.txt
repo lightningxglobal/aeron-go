@@ -1,0 +1,24 @@
+# Pinned official upstream identities for SPSC qualification.
+generated.utc=2026-10-13T02:32:56Z
+# Generation commands (SRC and JAR are caller-provided paths; see README.md):
+# git -C "$SRC" rev-parse "refs/tags/$TAG^{commit}"
+# shasum -a 256 "$SRC/$SOURCE" "$JAR"
+# unzip -p "$JAR" META-INF/MANIFEST.MF
+# unzip -p "$JAR" "org/agrona/concurrent/ringbuffer/$CLASS.class" | shasum -a 256
+agrona.url=https://github.com/aeron-io/agrona.git
+agrona.tag=2.5.0
+agrona.commit=eaaa178c2bc47d7c03ab45403e24d95d83c89152
+agrona.source.OneToOneRingBuffer.sha256=7b6df0b8f4966f081c2d628fb6ff3b900d874d4a5f80e4a934a1a6b8fc813326
+agrona.source.RingBufferDescriptor.sha256=2b5d2397ffc46ad8102df7482748fbafe110a4fb8368ed18030ae7ea10316b03
+agrona.source.RecordDescriptor.sha256=33884e2d952c861af9ee0e6fd7490225401578e8420a1f7fdaf04b847b9321b1
+aeron.url=https://github.com/aeron-io/aeron.git
+aeron.tag=1.52.3
+aeron.commit=c1216aff896a2e182e792e55871b8d29a1e4b767
+aeron.source.aeron_spsc_rb.c.sha256=b1f1650dc2d73aff789ce7353014516ab9a5c9a7bce9d4d7412d1a1813270052
+aeron.source.aeron_rb.h.sha256=efc64839d2d106d86005e27d20e49a01cfe968824f07bc153b66ec12702439a3
+agrona.jar.url=https://repo.maven.apache.org/maven2/org/agrona/agrona/2.5.0/agrona-2.5.0.jar
+agrona.jar.sha256=f6cb921f21e4fbcfa7a1e0654ac622ca168b8bf10ca89989cb6c0925bc8024c4
+agrona.jar.implementation-version=2.5.0
+agrona.class.OneToOneRingBuffer.sha256=1f887a7f3cfe7e35507aba1f26a1bbc070db363a2647d379867646bc93537f90
+agrona.class.RingBufferDescriptor.sha256=350488f8c928c2bf85f4f93c89168b192632230605ddea103345093213233a19
+agrona.class.RecordDescriptor.sha256=4bdb5bc9a65d2bfe13e9a1ccc4018241df3339e6c591c63553610bc790ceada8
