@@ -8,6 +8,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"math"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -28,6 +29,7 @@ func TestClusteredServiceAgentLargePrincipalRealArchiveSnapshotRestart(t *testin
 	root := t.TempDir()
 	aeronDir := filepath.Join(root, "aeron")
 	archiveDir := filepath.Join(root, "archive")
+	controlChannel := fmt.Sprintf("aeron:udp?endpoint=127.0.0.1:%d", task3ReserveUDPPort(t))
 	requestChannel := "aeron:ipc?alias=cluster-service-archive-ctrl-req|term-length=128k"
 	var driverLog bytes.Buffer
 	driver := exec.Command(java,
@@ -35,7 +37,9 @@ func TestClusteredServiceAgentLargePrincipalRealArchiveSnapshotRestart(t *testin
 		"--add-opens", "java.base/sun.nio.ch=ALL-UNNAMED",
 		"-Daeron.dir="+aeronDir,
 		"-Daeron.archive.dir="+archiveDir,
-		"-Daeron.archive.control.channel="+requestChannel,
+		"-Daeron.archive.control.channel="+controlChannel,
+		"-Daeron.archive.local.control.channel="+requestChannel,
+		"-Daeron.archive.replication.channel=aeron:udp?endpoint=127.0.0.1:0",
 		"-Daeron.threading.mode=SHARED",
 		"-Daeron.archive.threading.mode=SHARED",
 		"-Daeron.term.buffer.length=64k",
@@ -110,6 +114,19 @@ func TestClusteredServiceAgentLargePrincipalRealArchiveSnapshotRestart(t *testin
 	if !service.sessionsAtStart[41] {
 		t.Fatalf("restored session was not visible during OnStart: %v", service.sessionsAtStart)
 	}
+}
+
+func task3ReserveUDPPort(t *testing.T) int {
+	t.Helper()
+	conn, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("reserve Archive control port: %v", err)
+	}
+	port := conn.LocalAddr().(*net.UDPAddr).Port
+	if err := conn.Close(); err != nil {
+		t.Fatalf("release Archive control port: %v", err)
+	}
+	return port
 }
 
 func task3QualifiedJavaRuntime(t *testing.T) (string, string) {
