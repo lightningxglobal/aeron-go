@@ -3,7 +3,7 @@
 package client
 
 import (
-	"sync/atomic"
+	"strings"
 	"testing"
 	"time"
 
@@ -51,8 +51,8 @@ func TestJavaClusterCloseLocalReleasesOwnedResources(t *testing.T) {
 	}
 }
 
-// A stopped driver makes real Publication/Subscription.Close return errors.
-// The owner closes outside the error handler after the timeout notification.
+// The conductor owns cleanup after driver loss and reports release failures
+// through the Aeron ErrorHandler before CloseLocal closes the remaining resources.
 func TestJavaClusterCloseLocalContinuesAfterDriverLoss(t *testing.T) {
 	fixture := startJavaAuthFixture(t, 1)
 	listener := &javaAuthListener{}
@@ -60,8 +60,8 @@ func TestJavaClusterCloseLocalContinuesAfterDriverLoss(t *testing.T) {
 	options.IngressChannel = "aeron:udp"
 	options.IngressEndpoints = fixture.ingressEndpoints
 	options.CredentialsSupplier = &javaAuthCredentials{initial: []byte("direct-ok"), response: func([]byte) []byte { return nil }}
-	var notifications atomic.Int32
-	ctx := aeron.NewContext().AeronDir(fixture.clientAeronDir).MediaDriverTimeout(time.Second).ErrorHandler(func(error) { notifications.Add(1) })
+	notifications := make(chan error, 16)
+	ctx := aeron.NewContext().AeronDir(fixture.clientAeronDir).MediaDriverTimeout(time.Second).ErrorHandler(func(err error) { notifications <- err })
 	ac, err := NewAeronCluster(ctx, options, listener)
 	if err != nil {
 		t.Fatal(err)
@@ -70,18 +70,29 @@ func TestJavaClusterCloseLocalContinuesAfterDriverLoss(t *testing.T) {
 	awaitJavaAuthConnected(t, ac, listener)
 	owned, egress, leader := ac.aeronClient, ac.egressSub, ac.ingressPub
 	// This member uses a healthy independent conductor: it must still be closed
-	// after the real leader resource release fails.
+	// after the conductor reports the real leader resource release failure.
 	other := newConnectTestPublication(t)
 	ac.memberByIdMap[99] = &memberIngress{memberId: 99, publication: other}
 	if err := fixture.cmd.Process.Kill(); err != nil {
 		t.Fatal(err)
 	}
-	deadline := time.Now().Add(5 * time.Second)
-	for notifications.Load() == 0 && time.Now().Before(deadline) {
-		time.Sleep(time.Millisecond)
-	}
-	if notifications.Load() == 0 {
-		t.Fatal("no driver-loss notification")
+	deadline := time.NewTimer(5 * time.Second)
+	defer deadline.Stop()
+	// Await all three notifications so the conductor has taken release ownership.
+	// The initial heartbeat notification alone does not establish that ordering.
+	for i := 0; i < 3; i++ {
+		select {
+		case err := <-notifications:
+			if i == 0 {
+				if !strings.Contains(err.Error(), "MediaDriver keepalive") {
+					t.Fatalf("expected driver-loss notification, got %v", err)
+				}
+			} else if err.Error() != "driver is inactive" {
+				t.Fatalf("expected publication/subscription release failure, got %v", err)
+			}
+		case <-deadline.C:
+			t.Fatalf("received %d of 3 driver-loss and release notifications", i)
+		}
 	}
 	core, entries := observer.New(zap.WarnLevel)
 	original := logger.Sugar()
@@ -91,13 +102,16 @@ func TestJavaClusterCloseLocalContinuesAfterDriverLoss(t *testing.T) {
 	if !owned.IsClosed() || !leader.IsClosed() || !egress.IsClosed() || !other.IsClosed() {
 		t.Fatal("release failure prevented remaining cleanup")
 	}
-	if entries.FilterMessage("error closing ingress publication: driver is inactive").Len() != 1 || entries.FilterMessage("error closing egress subscription: driver is inactive").Len() != 1 {
-		t.Fatalf("resource release failures were not visible: %v", entries.All())
-	}
+
 	n := entries.Len()
 	closeLocalForTest(t, ac)
 	ac.Close()
 	if entries.Len() != n {
 		t.Fatal("repeated cleanup retried failed releases")
+	}
+	select {
+	case err := <-notifications:
+		t.Fatalf("cleanup repeated an error notification: %v", err)
+	default:
 	}
 }
