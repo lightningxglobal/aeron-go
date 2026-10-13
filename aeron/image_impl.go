@@ -232,6 +232,12 @@ func (image *image) Position() int64 {
 	return image.subscriberPosition.get()
 }
 
+// JoinPosition returns the immutable subscriber position at which this image
+// became available. It is stable even as Position advances while polling.
+func (image *image) JoinPosition() int64 {
+	return image.joinPosition
+}
+
 // IsEndOfStream returns if the current consumed position at the end of the stream?
 func (image *image) IsEndOfStream() bool {
 	if image.IsClosed() {

@@ -77,8 +77,12 @@ type ClusteredServiceAgent struct {
 	timeUnit                 codecs.ClusterTimeUnitEnum
 	memberId                 int32
 	nextAckId                int64
+	leadershipTermId         int64
+	activeLogSessionId       int32
 	terminationPosition      int64
 	isServiceActive          bool
+	recoveryComplete         bool
+	activeLogJoined          bool
 	role                     Role
 	service                  ClusteredService
 	sessions                 map[int64]ClientSession
@@ -86,6 +90,7 @@ type ClusteredServiceAgent struct {
 	commitPosition           *counters.ReadableCounter
 	sessionMsgHdrBuffer      *atomic.Buffer
 	snapshotTestOps          *snapshotTestOps
+	activeLogTestOps         *activeLogTestOps
 }
 
 func NewClusteredServiceAgent(
@@ -150,6 +155,8 @@ func NewClusteredServiceAgent(
 		counters:            countersReader,
 		markFile:            cmf,
 		role:                Follower,
+		leadershipTermId:    NullValue,
+		activeLogSessionId:  int32(NullValue),
 		service:             service,
 		logPosition:         NullPosition,
 		terminationPosition: NullPosition,
@@ -189,7 +196,11 @@ func (agent *ClusteredServiceAgent) StartAndRun() error {
 }
 
 func (agent *ClusteredServiceAgent) doDuty() (int, error) {
-	return agent.afterDuty(agent.DoWork())
+	workCount, err := agent.doWork()
+	if err != nil {
+		return workCount, err
+	}
+	return agent.afterDuty(workCount)
 }
 
 func (agent *ClusteredServiceAgent) afterDuty(workCount int) (int, error) {
@@ -262,6 +273,7 @@ func (agent *ClusteredServiceAgent) recoverState() error {
 		agent.aeronClient.ClientID(),
 		agent.opts.ServiceId,
 	)
+	agent.completeRecovery(leadershipTermId)
 	return nil
 }
 
@@ -388,24 +400,34 @@ func (agent *ClusteredServiceAgent) checkForClockTick() bool {
 	return false
 }
 
-func (agent *ClusteredServiceAgent) pollServiceAdapter() {
+func (agent *ClusteredServiceAgent) pollServiceAdapter() error {
 	agent.serviceAdapter.poll()
-
-	if agent.activeLogEvent != nil && agent.logAdapter.image == nil {
-		event := agent.activeLogEvent
-		agent.activeLogEvent = nil
-		agent.joinActiveLog(event)
+	if err := agent.processPendingActiveLog(); err != nil {
+		return err
 	}
-
 	if agent.terminationPosition != NullPosition && agent.logPosition >= agent.terminationPosition {
 		if agent.logPosition > agent.terminationPosition {
 			logger.Errorf("service terminate: logPos=%d > terminationPos=%d", agent.logPosition, agent.terminationPosition)
 		}
 		agent.terminate()
 	}
+	return nil
+}
+
+func (agent *ClusteredServiceAgent) processPendingActiveLog() error {
+	if agent.activeLogEvent != nil && agent.logAdapter.image == nil {
+		event := agent.activeLogEvent
+		err := agent.joinActiveLog(event)
+		if err != nil {
+			return err
+		}
+		agent.activeLogEvent = nil
+	}
+	return nil
 }
 
 func (agent *ClusteredServiceAgent) terminate() {
+	agent.withdrawActiveLog(true)
 	agent.isServiceActive = false
 	agent.service.OnTerminate(agent)
 	agent.proxy.serviceAckRequest(
@@ -419,10 +441,20 @@ func (agent *ClusteredServiceAgent) terminate() {
 }
 
 func (agent *ClusteredServiceAgent) DoWork() int {
+	work, err := agent.doWork()
+	if err != nil {
+		panic(err)
+	}
+	return work
+}
+
+func (agent *ClusteredServiceAgent) doWork() (int, error) {
 	work := 0
 
 	if agent.checkForClockTick() {
-		agent.pollServiceAdapter()
+		if err := agent.pollServiceAdapter(); err != nil {
+			return work, err
+		}
 	}
 
 	if agent.logAdapter.image != nil {
@@ -433,7 +465,7 @@ func (agent *ClusteredServiceAgent) DoWork() int {
 		}
 	}
 
-	return work
+	return work, nil
 }
 
 func (agent *ClusteredServiceAgent) onJoinLog(
@@ -458,6 +490,7 @@ func (agent *ClusteredServiceAgent) onJoinLog(
 		role:           role,
 		logChannel:     logChannel,
 	}
+	agent.beginActiveLogJoin()
 	agent.activeLogEvent = event
 }
 
@@ -472,17 +505,42 @@ type activeLogEvent struct {
 	logChannel     string
 }
 
-func (agent *ClusteredServiceAgent) joinActiveLog(event *activeLogEvent) error {
-	logSub, err := agent.aeronClient.AddSubscription(event.logChannel, event.logStreamId)
+type activeLogTestOps struct {
+	addSubscription   func(string, int32) (*aeron.Subscription, error)
+	awaitImage        func(int32, *aeron.Subscription) aeron.Image
+	closeSubscription func(*aeron.Subscription) error
+}
+
+func (agent *ClusteredServiceAgent) joinActiveLog(event *activeLogEvent) (err error) {
+	var logSub *aeron.Subscription
+	if agent.activeLogTestOps != nil && agent.activeLogTestOps.addSubscription != nil {
+		logSub, err = agent.activeLogTestOps.addSubscription(event.logChannel, event.logStreamId)
+	} else {
+		logSub, err = agent.aeronClient.AddSubscription(event.logChannel, event.logStreamId)
+	}
 	if err != nil {
 		return err
 	}
-	img := agent.awaitImage(event.logSessionId, logSub)
-	if img.Position() != agent.logPosition {
-		return fmt.Errorf("joinActiveLog - image.position=%v expected=%v", img.Position(), agent.logPosition)
+	joined := false
+	defer func() {
+		if !joined {
+			var closeErr error
+			if agent.activeLogTestOps != nil && agent.activeLogTestOps.closeSubscription != nil {
+				closeErr = agent.activeLogTestOps.closeSubscription(logSub)
+			} else {
+				closeErr = logSub.Close()
+			}
+			err = errors.Join(err, closeErr)
+		}
+	}()
+	var img aeron.Image
+	if agent.activeLogTestOps != nil && agent.activeLogTestOps.awaitImage != nil {
+		img = agent.activeLogTestOps.awaitImage(event.logSessionId, logSub)
+	} else {
+		img = agent.awaitImage(event.logSessionId, logSub)
 	}
-	if event.logPosition != agent.logPosition {
-		return fmt.Errorf("joinActiveLog - event.logPos=%v expected=%v", event.logPosition, agent.logPosition)
+	if err = validateActiveLogJoin(img, event, agent.logPosition); err != nil {
+		return err
 	}
 	agent.logAdapter.image = img
 	agent.logAdapter.maxLogPosition = event.maxLogPosition
@@ -499,7 +557,34 @@ func (agent *ClusteredServiceAgent) joinActiveLog(event *activeLogEvent) error {
 	agent.markFile.flyweight.MemberId.Set(agent.memberId)
 
 	agent.onActiveLogJoined(event.role)
+	agent.completeActiveLogJoin(event.logSessionId)
+	joined = true
 	return nil
+}
+
+func validateActiveLogJoin(img aeron.Image, event *activeLogEvent, expectedPosition int64) error {
+	if img == nil || event == nil {
+		return fmt.Errorf("joinActiveLog - image and event required")
+	}
+	joinPosition, ok := imageJoinPosition(img)
+	if !ok {
+		return fmt.Errorf("joinActiveLog - image join position unavailable")
+	}
+	if joinPosition != expectedPosition {
+		return fmt.Errorf("joinActiveLog - image.joinPosition=%v expected=%v", joinPosition, expectedPosition)
+	}
+	if event.logPosition != expectedPosition {
+		return fmt.Errorf("joinActiveLog - event.logPos=%v expected=%v", event.logPosition, expectedPosition)
+	}
+	return nil
+}
+
+func imageJoinPosition(img aeron.Image) (int64, bool) {
+	joined, ok := img.(interface{ JoinPosition() int64 })
+	if !ok {
+		return NullPosition, false
+	}
+	return joined.JoinPosition(), true
 }
 
 func (agent *ClusteredServiceAgent) onActiveLogJoined(role Role) {
@@ -512,6 +597,7 @@ func (agent *ClusteredServiceAgent) onActiveLogJoined(role Role) {
 }
 
 func (agent *ClusteredServiceAgent) closeLog() {
+	agent.withdrawActiveLog(false)
 	imageLogPos := agent.logAdapter.image.Position()
 	if imageLogPos > agent.logPosition {
 		agent.logPosition = imageLogPos
@@ -625,6 +711,7 @@ func (agent *ClusteredServiceAgent) onNewLeadershipTermEvent(
 			util.SemanticVersionToString(uint32(appVersion))))
 	}
 	agent.sessionMsgHdrBuffer.PutInt64(SBEHeaderLength, leadershipTermId)
+	agent.recordLeadershipTerm(leadershipTermId)
 	agent.logPosition = logPosition
 	agent.clusterTime = timestamp
 	agent.timeUnit = timeUnit
@@ -819,6 +906,78 @@ func (agent *ClusteredServiceAgent) Idle(workCount int) {
 
 func (agent *ClusteredServiceAgent) LogPosition() int64 {
 	return agent.logPosition
+}
+
+// ServiceProgress is a synchronous snapshot for the clustered service duty
+// thread. It must not be read concurrently with StartAndRun.
+type ServiceProgress struct {
+	RecoveryComplete, ActiveLogJoined, CaughtUp                        bool
+	Role                                                               Role
+	MemberID                                                           int32
+	LeadershipTermID                                                   int64
+	ActiveLogSessionID                                                 int32
+	JoinPosition, ConsumedPosition, CommitPosition, AppliedLogPosition int64
+}
+
+// ServiceProgress returns one internally consistent view after the current
+// duty's bounded log poll. Callers must invoke it from the service duty thread.
+func (agent *ClusteredServiceAgent) ServiceProgress() ServiceProgress {
+	commitPosition := int64(NullPosition)
+	if agent.commitPosition != nil {
+		commitPosition = agent.commitPosition.Get()
+	}
+	return agent.serviceProgress(commitPosition)
+}
+
+func (agent *ClusteredServiceAgent) serviceProgress(commitPosition int64) ServiceProgress {
+	progress := ServiceProgress{
+		RecoveryComplete:   agent.recoveryComplete,
+		ActiveLogJoined:    agent.activeLogJoined,
+		Role:               agent.role,
+		MemberID:           agent.memberId,
+		LeadershipTermID:   agent.leadershipTermId,
+		ActiveLogSessionID: agent.activeLogSessionId,
+		JoinPosition:       NullPosition,
+		ConsumedPosition:   NullPosition,
+		CommitPosition:     commitPosition,
+		AppliedLogPosition: agent.logPosition,
+	}
+	if agent.logAdapter != nil && agent.logAdapter.image != nil {
+		if joinPosition, ok := imageJoinPosition(agent.logAdapter.image); ok {
+			progress.JoinPosition = joinPosition
+		}
+		progress.ConsumedPosition = agent.logAdapter.image.Position()
+	}
+	progress.CaughtUp = progress.RecoveryComplete && progress.ActiveLogJoined &&
+		progress.CommitPosition >= progress.JoinPosition && progress.ConsumedPosition >= progress.CommitPosition
+	return progress
+}
+
+func (agent *ClusteredServiceAgent) completeRecovery(leadershipTermID int64) {
+	agent.leadershipTermId = leadershipTermID
+	agent.recoveryComplete = true
+}
+
+func (agent *ClusteredServiceAgent) beginActiveLogJoin() {
+	agent.activeLogJoined = false
+	agent.activeLogSessionId = int32(NullValue)
+}
+
+func (agent *ClusteredServiceAgent) completeActiveLogJoin(sessionID int32) {
+	agent.activeLogSessionId = sessionID
+	agent.activeLogJoined = true
+}
+
+func (agent *ClusteredServiceAgent) withdrawActiveLog(clearRecovery bool) {
+	agent.activeLogJoined = false
+	agent.activeLogSessionId = int32(NullValue)
+	if clearRecovery {
+		agent.recoveryComplete = false
+	}
+}
+
+func (agent *ClusteredServiceAgent) recordLeadershipTerm(leadershipTermID int64) {
+	agent.leadershipTermId = leadershipTermID
 }
 
 func (agent *ClusteredServiceAgent) MemberId() int32 {
