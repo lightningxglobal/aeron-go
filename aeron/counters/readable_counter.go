@@ -16,6 +16,8 @@ package counters
 
 import (
 	"fmt"
+
+	"github.com/lirm/aeron-go/aeron/atomic"
 )
 
 // Aeron.NullValue, but using it directly creates a circular dependency
@@ -27,7 +29,7 @@ type ReadableCounter struct {
 	CounterId      int32
 	metaDataOffset int32
 	valueOffset    int32
-	isClosed       bool
+	isClosed       atomic.Bool
 }
 
 func NewReadableRegisteredCounter(reader *Reader, registrationId int64, counterId int32) (*ReadableCounter, error) {
@@ -36,7 +38,7 @@ func NewReadableRegisteredCounter(reader *Reader, registrationId int64, counterI
 	}
 	metaDataOffset := counterId * MetadataLength
 	valueOffset := counterId * CounterLength
-	return &ReadableCounter{reader, registrationId, counterId, metaDataOffset, valueOffset, false}, nil
+	return &ReadableCounter{reader, registrationId, counterId, metaDataOffset, valueOffset, atomic.Bool{}}, nil
 }
 
 func NewReadableCounter(reader *Reader, counterId int32) (*ReadableCounter, error) {
@@ -60,9 +62,9 @@ func (rc *ReadableCounter) GetWeak() int64 {
 }
 
 func (rc *ReadableCounter) Close() {
-	rc.isClosed = true
+	rc.isClosed.Set(true)
 }
 
 func (rc *ReadableCounter) IsClosed() bool {
-	return rc.isClosed
+	return rc.isClosed.Get()
 }
