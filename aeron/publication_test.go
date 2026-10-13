@@ -251,6 +251,21 @@ func TestPublication_MaxPayloadLength(t *testing.T) {
 	require.Equal(t, int32(992), pub.MaxPayloadLength(), "cached capacity remains available after unmapping")
 }
 
+func TestPublication_MaxMessageLength(t *testing.T) {
+	pub, lb := newClaimTestPublication(t)
+	require.Equal(t, logbuffer.ComputeMaxMessageLength(lb.Buffer(0).Capacity()), pub.MaxMessageLength())
+	oversize := atomic.MakeBuffer(make([]byte, pub.MaxMessageLength()+1))
+	require.Panics(t, func() { pub.Offer(oversize, 0, oversize.Capacity(), nil) })
+
+	const termLengthAboveCap = int32(256 * 1024 * 1024)
+	pub.maxMessageLength = logbuffer.ComputeMaxMessageLength(termLengthAboveCap)
+	require.Equal(t, int32(16*1024*1024), pub.MaxMessageLength())
+
+	require.NoError(t, lb.Close())
+	pub.isClosed.Set(true)
+	require.Equal(t, int32(16*1024*1024), pub.MaxMessageLength(), "cached limit remains available after unmapping")
+}
+
 func TestPublication_TryClaimCommitAcrossRotations(t *testing.T) {
 	pub, lb := newClaimTestPublication(t)
 	var claim logbuffer.Claim

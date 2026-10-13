@@ -130,6 +130,11 @@ func (pub *Publication) MaxPayloadLength() int32 {
 	return pub.maxPayloadLength
 }
 
+// MaxMessageLength returns the immutable maximum message length cached at construction.
+func (pub *Publication) MaxMessageLength() int32 {
+	return pub.maxMessageLength
+}
+
 // IsConnected returns whether this publication is connected to the driver (not whether it has any Subscriptions)
 func (pub *Publication) IsConnected() bool {
 	return !pub.IsClosed() && pub.metaData.IsConnected.Get() == 1
