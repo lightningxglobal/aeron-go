@@ -24,10 +24,11 @@ import (
 )
 
 type Header struct {
-	buffer              atomic.Buffer
-	offset              int32
-	initialTermID       int32
-	positionBitsToShift int32
+	buffer                atomic.Buffer
+	offset                int32
+	initialTermID         int32
+	positionBitsToShift   int32
+	fragmentedFrameLength int32
 }
 
 //go:norace
@@ -39,7 +40,7 @@ func (hdr *Header) Wrap(ptr unsafe.Pointer, length int32) *Header {
 // Position calculates the current position to which the image has advanced on
 // reading this message.
 func (hdr *Header) Position() int64 {
-	resultingOffset := util.AlignInt32(hdr.Offset()+hdr.FrameLength(), FrameAlignment)
+	resultingOffset := hdr.NextTermOffset()
 	return computePosition(hdr.TermId(), resultingOffset, hdr.positionBitsToShift, hdr.InitialTermId())
 }
 
@@ -53,6 +54,18 @@ func (hdr *Header) Flags() uint8 {
 
 func (hdr *Header) FrameLength() int32 {
 	return GetFrameLength(&hdr.buffer, hdr.offset)
+}
+
+func (hdr *Header) TermOffset() int32 {
+	return hdr.buffer.GetInt32(hdr.offset + DataFrameHeader.TermOffsetFieldOffset)
+}
+
+func (hdr *Header) NextTermOffset() int32 {
+	frameLength := hdr.FrameLength()
+	if hdr.fragmentedFrameLength > 0 {
+		frameLength = hdr.fragmentedFrameLength
+	}
+	return util.AlignInt32(hdr.TermOffset()+frameLength, FrameAlignment)
 }
 
 func (hdr *Header) TermId() int32 {
@@ -80,6 +93,10 @@ func (hdr *Header) InitialTermId() int32 {
 	return hdr.initialTermID
 }
 
+func (hdr *Header) PositionBitsToShift() int32 {
+	return hdr.positionBitsToShift
+}
+
 func (hdr *Header) SetInitialTermID(initialTermID int32) *Header {
 	hdr.initialTermID = initialTermID
 	return hdr
@@ -98,6 +115,15 @@ func (hdr *Header) SetReservedValue(reservedValue int64) *Header {
 func (hdr *Header) SetSessionId(value int32) *Header {
 	hdr.buffer.PutInt32(sessionIdOffset(hdr.offset), value)
 	return hdr
+}
+
+func (hdr *Header) SetFragmentedFrameLength(length int32) *Header {
+	hdr.fragmentedFrameLength = length
+	return hdr
+}
+
+func (hdr *Header) CopyFrameHeader(dst *atomic.Buffer, offset int32) {
+	dst.PutBytes(offset, &hdr.buffer, hdr.offset, DataFrameHeader.Length)
 }
 
 // computePosition computes the current position in absolute number of bytes.

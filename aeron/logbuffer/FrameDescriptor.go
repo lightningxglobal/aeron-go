@@ -23,6 +23,8 @@ import (
 const (
 	// FrameAlignment frame alignment
 	FrameAlignment int32 = 32
+	// MaxMessageLength is the absolute Aeron message length limit.
+	MaxMessageLength int32 = 16 * 1024 * 1024
 )
 
 func flagsOffset(frameOffset int32) int32 {
@@ -46,7 +48,11 @@ func streamIdOffset(frameOffset int32) int32 {
 }
 
 func ComputeMaxMessageLength(capacity int32) int32 {
-	return capacity / 8
+	maxMessageLength := capacity / 8
+	if maxMessageLength > MaxMessageLength {
+		return MaxMessageLength
+	}
+	return maxMessageLength
 }
 
 func typeOffset(frameOffset int32) int32 {

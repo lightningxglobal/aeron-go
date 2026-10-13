@@ -240,15 +240,26 @@ func (*snapshotTestImage) IsClosed() bool { return false }
 func (i *snapshotTestImage) BoundedPoll(handler term.FragmentHandler, _ int64, fragmentLimit int) int {
 	return i.Poll(handler, fragmentLimit)
 }
-func (*snapshotTestImage) ControlledPoll(term.ControlledFragmentHandler, int) int { return 0 }
-func (*snapshotTestImage) Position() int64                                        { return 0 }
-func (*snapshotTestImage) IsEndOfStream() bool                                    { return false }
-func (*snapshotTestImage) SessionID() int32                                       { return 0 }
-func (*snapshotTestImage) CorrelationID() int64                                   { return 0 }
-func (*snapshotTestImage) SubscriptionRegistrationID() int64                      { return 0 }
-func (*snapshotTestImage) TermBufferLength() int32                                { return 0 }
-func (*snapshotTestImage) ActiveTransportCount() int32                            { return 0 }
-func (*snapshotTestImage) Close() error                                           { return nil }
+func (i *snapshotTestImage) ControlledPoll(handler term.ControlledFragmentHandler, fragmentLimit int) int {
+	if i.next >= len(i.frames) || fragmentLimit == 0 {
+		return 0
+	}
+	fragment := newSnapshotFragment(i.frames[i.next], testUnfragmented, int32(i.next)*64)
+	action := handler(atomic.MakeBuffer(fragment.payload), 0, int32(len(fragment.payload)), fragment.header(64*1024))
+	if action == term.ControlledPollActionAbort {
+		return 0
+	}
+	i.next++
+	return 1
+}
+func (*snapshotTestImage) Position() int64                   { return 0 }
+func (*snapshotTestImage) IsEndOfStream() bool               { return false }
+func (*snapshotTestImage) SessionID() int32                  { return 0 }
+func (*snapshotTestImage) CorrelationID() int64              { return 0 }
+func (*snapshotTestImage) SubscriptionRegistrationID() int64 { return 0 }
+func (*snapshotTestImage) TermBufferLength() int32           { return 64 * 1024 }
+func (*snapshotTestImage) ActiveTransportCount() int32       { return 0 }
+func (*snapshotTestImage) Close() error                      { return nil }
 
 type snapshotSessionService struct {
 	sessionsAtStart  map[int64]bool

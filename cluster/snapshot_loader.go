@@ -19,19 +19,21 @@ import (
 	"github.com/lirm/aeron-go/aeron"
 	"github.com/lirm/aeron-go/aeron/atomic"
 	"github.com/lirm/aeron-go/aeron/logbuffer"
+	"github.com/lirm/aeron-go/aeron/logbuffer/term"
 	"github.com/lirm/aeron-go/cluster/codecs"
 )
 
 type snapshotLoader struct {
-	agent      *ClusteredServiceAgent
-	img        aeron.Image
-	marshaller *codecs.SbeGoMarshaller
-	isDone     bool
-	inSnapshot bool
-	appVersion int32
-	timeUnit   codecs.ClusterTimeUnitEnum
-	err        error
-	newSession func(int64, int32, string, []byte, *ClusteredServiceAgent) (*containerClientSession, error)
+	agent             *ClusteredServiceAgent
+	img               aeron.Image
+	marshaller        *codecs.SbeGoMarshaller
+	isDone            bool
+	inSnapshot        bool
+	appVersion        int32
+	timeUnit          codecs.ClusterTimeUnitEnum
+	err               error
+	newSession        func(int64, int32, string, []byte, *ClusteredServiceAgent) (*containerClientSession, error)
+	fragmentAssembler *aeron.ImageControlledFragmentAssembler
 }
 
 func newSnapshotLoader(agent *ClusteredServiceAgent, img aeron.Image) *snapshotLoader {
@@ -39,14 +41,25 @@ func newSnapshotLoader(agent *ClusteredServiceAgent, img aeron.Image) *snapshotL
 	if newSession == nil {
 		newSession = newContainerClientSession
 	}
-	return &snapshotLoader{agent: agent, img: img, marshaller: codecs.NewSbeGoMarshaller(), newSession: newSession}
+	loader := &snapshotLoader{agent: agent, img: img, marshaller: codecs.NewSbeGoMarshaller(), newSession: newSession}
+	loader.fragmentAssembler = aeron.NewImageControlledFragmentAssembler(
+		loader.onFragment,
+		aeron.DefaultFragmentAssemblyBufferLength,
+		logbuffer.ComputeMaxMessageLength(img.TermBufferLength()),
+	)
+	return loader
 }
 
 func (loader *snapshotLoader) poll() int {
 	if loader.isDone {
 		return 0
 	}
-	return loader.img.Poll(loader.onFragment, 1)
+	fragmentsRead := loader.img.ControlledPoll(loader.fragmentAssembler.OnFragment, 10)
+	if err := loader.fragmentAssembler.Err(); err != nil {
+		loader.err = err
+		loader.isDone = true
+	}
+	return fragmentsRead
 }
 
 func (loader *snapshotLoader) onFragment(
@@ -54,18 +67,21 @@ func (loader *snapshotLoader) onFragment(
 	offset int32,
 	length int32,
 	header *logbuffer.Header,
-) {
+) term.ControlledPollAction {
 	if length < SBEHeaderLength {
-		return
+		loader.err = fmt.Errorf("snapshot fragment too short: length=%d", length)
+		loader.isDone = true
+		return term.ControlledPollActionAbort
 	}
 	blockLength := buffer.GetUInt16(offset)
 	templateId := buffer.GetUInt16(offset + 2)
 	schemaId := buffer.GetUInt16(offset + 4)
 	version := buffer.GetUInt16(offset + 6)
 	if schemaId != ClusterSchemaId {
-		logger.Errorf("SnapshotLoader: unexpected schemaId=%d templateId=%d blockLen=%d version=%d",
+		loader.err = fmt.Errorf("unexpected snapshot schemaId=%d templateId=%d blockLen=%d version=%d",
 			schemaId, templateId, blockLength, version)
-		return
+		loader.isDone = true
+		return term.ControlledPollActionAbort
 	}
 	offset += SBEHeaderLength
 	length -= SBEHeaderLength
@@ -79,12 +95,16 @@ func (loader *snapshotLoader) onFragment(
 		if err := marker.Decode(loader.marshaller, buf, version, blockLength, true); err != nil {
 			loader.err = err
 			loader.isDone = true
+			return term.ControlledPollActionAbort
 		} else if marker.TypeId != snapshotTypeId {
 			loader.err = fmt.Errorf("unexpected snapshot type: %d", marker.TypeId)
+			loader.isDone = true
+			return term.ControlledPollActionAbort
 		} else if marker.Mark == codecs.SnapshotMark.BEGIN {
 			if loader.inSnapshot {
 				loader.err = fmt.Errorf("already in snapshot, pos=%d", header.Position())
 				loader.isDone = true
+				return term.ControlledPollActionAbort
 			} else {
 				loader.inSnapshot = true
 				loader.appVersion = marker.AppVersion
@@ -94,19 +114,23 @@ func (loader *snapshotLoader) onFragment(
 			if !loader.inSnapshot {
 				loader.err = fmt.Errorf("missing beging snapshot, pos=%d", header.Position())
 				loader.isDone = true
+				return term.ControlledPollActionAbort
 			} else {
 				loader.inSnapshot = false
 				loader.isDone = true
+				return term.ControlledPollActionBreak
 			}
 		} else {
 			loader.err = fmt.Errorf("unexpected snapshot mark, pos=%d inSnapshot=%v mark=%v", header.Position(), loader.inSnapshot, marker.Mark)
 			loader.isDone = true
+			return term.ControlledPollActionAbort
 		}
 	case clientSessionTemplateId:
 		s := codecs.ClientSession{}
 		if err := s.Decode(loader.marshaller, buf, version, blockLength, true); err != nil {
 			loader.err = err
 			loader.isDone = true
+			return term.ControlledPollActionAbort
 		} else {
 			container, err := loader.newSession(
 				s.ClusterSessionId, s.ResponseStreamId, string(s.ResponseChannel), s.EncodedPrincipal, loader.agent)
@@ -115,9 +139,11 @@ func (loader *snapshotLoader) onFragment(
 			} else {
 				loader.err = err
 				loader.isDone = true
+				return term.ControlledPollActionAbort
 			}
 		}
 	default:
 		logger.Debugf("SnapshotLoader: unknown templateId=%d at pos=%d", templateId, header.Position())
 	}
+	return term.ControlledPollActionContinue
 }
