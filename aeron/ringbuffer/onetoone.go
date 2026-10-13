@@ -50,11 +50,28 @@ var (
 	ErrMessageTooLong          = errors.New("message exceeds maximum length")
 	ErrInvalidSourceRegion     = errors.New("source buffer region is invalid")
 	ErrSourceOverlap           = errors.New("source overlaps ring buffer")
+	ErrFull                    = errors.New("ring buffer is full")
+	ErrInvalidClaim            = errors.New("claim payload index is invalid")
+	ErrClaimReleased           = errors.New("claim was already committed or aborted")
 )
 
 // Handler receives a borrowed view of a message in the ring. The view is only
 // valid for the duration of the callback.
 type Handler func(msgTypeID int32, buffer *atomic.Buffer, index, length int32)
+
+// ControlledAction defines how ControlledRead advances after a callback.
+type ControlledAction int8
+
+const (
+	ControlledAbort ControlledAction = iota
+	ControlledBreak
+	ControlledCommit
+	ControlledContinue
+)
+
+// ControlledHandler receives a borrowed message view and controls whether the
+// current read continues and when its consumer position becomes visible.
+type ControlledHandler func(msgTypeID int32, buffer *atomic.Buffer, index, length int32) ControlledAction
 
 // OneToOne exchanges variable-length messages between exactly one producer and
 // one consumer. Multiple producers or multiple consumers are unsupported.
@@ -133,6 +150,116 @@ func (rb *OneToOne) MaxMsgLength() int32 { return rb.maxMsgLength }
 
 // Buffer returns the underlying data and trailer buffer.
 func (rb *OneToOne) Buffer() *atomic.Buffer { return rb.buffer }
+
+// TryClaim reserves a payload region for the sole producer to populate before
+// calling Commit or Abort exactly once.
+func (rb *OneToOne) TryClaim(msgTypeID, length int32) (int32, error) {
+	if msgTypeID < 1 {
+		return 0, ErrInvalidMessageType
+	}
+	if length < 0 {
+		return 0, ErrInvalidMessageLength
+	}
+	if length > rb.maxMsgLength {
+		return 0, ErrMessageTooLong
+	}
+
+	recordLength := length + oneToOneRecordHeaderLength
+	recordIndex := rb.claimCapacity(recordLength)
+	if recordIndex == oneToOneInsufficientCapacity {
+		return 0, ErrFull
+	}
+	rb.buffer.PutInt32Ordered(recordIndex, -recordLength)
+	rb.buffer.PutInt32(recordIndex+4, msgTypeID)
+	return recordIndex + oneToOneRecordHeaderLength, nil
+}
+
+// Commit publishes a previously claimed payload to the consumer.
+func (rb *OneToOne) Commit(payloadIndex int32) error {
+	recordIndex, recordLength, err := rb.claimedRecord(payloadIndex)
+	if err != nil {
+		return err
+	}
+	rb.buffer.PutInt32Ordered(recordIndex, -recordLength)
+	return nil
+}
+
+// Abort publishes a previously claimed payload as padding for the consumer to
+// skip.
+func (rb *OneToOne) Abort(payloadIndex int32) error {
+	recordIndex, recordLength, err := rb.claimedRecord(payloadIndex)
+	if err != nil {
+		return err
+	}
+	rb.buffer.PutInt32(recordIndex+4, oneToOnePaddingMsgTypeID)
+	rb.buffer.PutInt32Ordered(recordIndex, -recordLength)
+	return nil
+}
+
+func (rb *OneToOne) claimedRecord(payloadIndex int32) (int32, int32, error) {
+	recordIndex := payloadIndex - oneToOneRecordHeaderLength
+	if payloadIndex&(oneToOneRecordAlignment-1) != 0 || recordIndex < 0 || recordIndex > rb.capacity-oneToOneRecordHeaderLength {
+		return 0, 0, ErrInvalidClaim
+	}
+	recordLength := rb.buffer.GetInt32(recordIndex)
+	if recordLength >= 0 {
+		return 0, 0, ErrClaimReleased
+	}
+	return recordIndex, recordLength, nil
+}
+
+// ProducerPosition returns the byte position claimed by the producer.
+func (rb *OneToOne) ProducerPosition() int64 {
+	return rb.buffer.GetInt64Volatile(rb.tailPositionIndex)
+}
+
+// ConsumerPosition returns the byte position released by the consumer.
+func (rb *OneToOne) ConsumerPosition() int64 {
+	return rb.buffer.GetInt64Volatile(rb.headPositionIndex)
+}
+
+// Size returns a stable estimate of occupied bytes clamped to the ring's
+// capacity.
+func (rb *OneToOne) Size() int64 {
+	headAfter := rb.buffer.GetInt64Volatile(rb.headPositionIndex)
+	var headBefore, tail int64
+	for {
+		headBefore = headAfter
+		tail = rb.buffer.GetInt64Volatile(rb.tailPositionIndex)
+		headAfter = rb.buffer.GetInt64Volatile(rb.headPositionIndex)
+		if headAfter == headBefore {
+			break
+		}
+	}
+	size := tail - headAfter
+	if size < 0 {
+		return 0
+	}
+	if size > int64(rb.capacity) {
+		return int64(rb.capacity)
+	}
+	return size
+}
+
+// NextCorrelationID atomically reserves the next monotonically incrementing
+// correlation value, with two's-complement wrap matching Agrona.
+func (rb *OneToOne) NextCorrelationID() int64 {
+	return rb.buffer.GetAndAddInt64(rb.correlationIDCounterIndex, 1)
+}
+
+// ConsumerHeartbeatTime returns the last consumer heartbeat value.
+func (rb *OneToOne) ConsumerHeartbeatTime() int64 {
+	return rb.buffer.GetInt64Volatile(rb.consumerHeartbeatIndex)
+}
+
+// SetConsumerHeartbeatTime publishes a consumer heartbeat value.
+func (rb *OneToOne) SetConsumerHeartbeatTime(timeMs int64) {
+	rb.buffer.PutInt64Ordered(rb.consumerHeartbeatIndex, timeMs)
+}
+
+// Unblock is deliberately unsupported for SPSC. An abandoned claim requires
+// rebuilding the process-local ring.
+func (rb *OneToOne) Unblock() bool { return false }
 
 // Write attempts to append one message. A false, nil result means the ring has
 // insufficient capacity. The caller must be the ring's sole producer.
@@ -265,6 +392,60 @@ func (rb *OneToOne) Read(handler Handler, messageLimit int) (messagesRead int) {
 		}
 		handler(msgTypeID, rb.buffer, recordIndex+oneToOneRecordHeaderLength, recordLength-oneToOneRecordHeaderLength)
 		messagesRead++
+	}
+	return messagesRead
+}
+
+// ControlledRead delivers messages from one contiguous data segment while the
+// handler controls consumption and publication of the consumer position.
+func (rb *OneToOne) ControlledRead(handler ControlledHandler, messageLimit int) (messagesRead int) {
+	if messageLimit <= 0 {
+		return 0
+	}
+	head := rb.buffer.GetInt64(rb.headPositionIndex)
+	headIndex := int32(head) & (rb.capacity - 1)
+	contiguousBlockLength := rb.capacity - headIndex
+	bytesRead := int32(0)
+	defer func() {
+		if bytesRead > 0 {
+			rb.buffer.PutInt64Ordered(rb.headPositionIndex, head+int64(bytesRead))
+		}
+	}()
+
+	for bytesRead < contiguousBlockLength && messagesRead < messageLimit {
+		recordIndex := headIndex + bytesRead
+		recordLength := rb.buffer.GetInt32Volatile(recordIndex)
+		if recordLength <= 0 {
+			break
+		}
+		alignedLength := alignOneToOne(recordLength)
+		bytesRead += alignedLength
+		msgTypeID := rb.buffer.GetInt32(recordIndex + 4)
+		if msgTypeID == oneToOnePaddingMsgTypeID {
+			continue
+		}
+
+		action := handler(msgTypeID, rb.buffer, recordIndex+oneToOneRecordHeaderLength, recordLength-oneToOneRecordHeaderLength)
+		switch action {
+		case ControlledAbort:
+			bytesRead -= alignedLength
+			return messagesRead
+		case ControlledBreak:
+			messagesRead++
+			return messagesRead
+		case ControlledCommit:
+			messagesRead++
+			rb.buffer.PutInt64Ordered(rb.headPositionIndex, head+int64(bytesRead))
+			head += int64(bytesRead)
+			headIndex += bytesRead
+			contiguousBlockLength -= bytesRead
+			bytesRead = 0
+		case ControlledContinue:
+			messagesRead++
+		default:
+			bytesRead -= alignedLength
+			panic("invalid controlled action")
+		}
 	}
 	return messagesRead
 }
