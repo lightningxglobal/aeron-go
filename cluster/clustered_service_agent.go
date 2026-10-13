@@ -58,6 +58,7 @@ type snapshotTestOps struct {
 	closeSubscription func(*aeron.Subscription) error
 	awaitRecordingID  func(int32) (int64, error)
 	write             func(*aeron.Publication, int64, int64) error
+	offer             func([]byte) int64
 	closePublication  func(*aeron.Publication) error
 }
 
@@ -851,6 +852,9 @@ func (agent *ClusteredServiceAgent) writeSnapshot(pub *aeron.Publication, logPos
 	}
 
 	snapshotTaker := newSnapshotTaker(agent.opts, pub)
+	if agent.snapshotTestOps != nil && agent.snapshotTestOps.offer != nil {
+		snapshotTaker.offerFunc = agent.snapshotTestOps.offer
+	}
 	if err := snapshotTaker.markBegin(logPos, leadershipTermId, agent.timeUnit, agent.opts.AppVersion); err != nil {
 		return err
 	}

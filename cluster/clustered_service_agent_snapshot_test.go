@@ -2,9 +2,11 @@ package cluster
 
 import (
 	"crypto/sha256"
+	"math"
 	"testing"
 
-	"github.com/lirm/aeron-go/cluster/codecs"
+	"github.com/lirm/aeron-go/aeron"
+	"github.com/lirm/aeron-go/aeron/idlestrategy"
 )
 
 func TestClientSessionSnapshotOrderDeterministic(t *testing.T) {
@@ -16,17 +18,7 @@ func TestClientSessionSnapshotOrderDeterministic(t *testing.T) {
 
 	var want [sha256.Size]byte
 	for i, insertionOrder := range insertionOrders {
-		agent := &ClusteredServiceAgent{sessions: make(map[int64]ClientSession)}
-		for _, id := range insertionOrder {
-			agent.addSessionFromSnapshot(&containerClientSession{
-				id:               id,
-				responseStreamId: 104,
-				responseChannel:  "aeron:ipc",
-				encodedPrincipal: []byte{byte(id)},
-			})
-		}
-
-		got := clientSessionSnapshotHash(t, agent)
+		got := clientSessionSnapshotHash(t, insertionOrder)
 		if i == 0 {
 			want = got
 			continue
@@ -37,29 +29,40 @@ func TestClientSessionSnapshotOrderDeterministic(t *testing.T) {
 	}
 }
 
-func clientSessionSnapshotHash(t *testing.T, agent *ClusteredServiceAgent) [sha256.Size]byte {
+func clientSessionSnapshotHash(t *testing.T, insertionOrder []int64) [sha256.Size]byte {
 	t.Helper()
 	hash := sha256.New()
-	marshaller := codecs.NewSbeGoMarshaller()
-	var encodeErr error
-	agent.ForEachClientSession(func(session ClientSession) bool {
-		var packet []byte
-		packet, encodeErr = codecs.ClientSessionPacket(
-			marshaller,
-			true,
-			session.Id(),
-			session.ResponseStreamId(),
-			[]byte(session.ResponseChannel()),
-			session.EncodedPrincipal(),
-		)
-		if encodeErr != nil {
-			return false
-		}
-		_, _ = hash.Write(packet)
-		return true
-	})
-	if encodeErr != nil {
-		t.Fatalf("encode client session snapshot: %v", encodeErr)
+	offers := 0
+	agent := &ClusteredServiceAgent{
+		opts: &Options{
+			IdleStrategy:  idlestrategy.Busy{},
+			RangeChecking: true,
+		},
+		service:                  &snapshotSessionService{},
+		sessions:                 make(map[int64]ClientSession),
+		markFileUpdateDeadlineMs: math.MaxInt64,
+		snapshotTestOps: &snapshotTestOps{
+			offer: func(packet []byte) int64 {
+				offers++
+				_, _ = hash.Write(packet)
+				return int64(len(packet))
+			},
+		},
+	}
+	for _, id := range insertionOrder {
+		agent.addSessionFromSnapshot(&containerClientSession{
+			id:               id,
+			responseStreamId: 104,
+			responseChannel:  "aeron:ipc",
+			encodedPrincipal: []byte{byte(id)},
+		})
+	}
+
+	if err := agent.writeSnapshot(&aeron.Publication{}, 101, 202); err != nil {
+		t.Fatalf("write snapshot: %v", err)
+	}
+	if want := len(insertionOrder) + 2; offers != want {
+		t.Fatalf("snapshot offers = %d, want %d", offers, want)
 	}
 
 	var sum [sha256.Size]byte

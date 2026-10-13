@@ -15,6 +15,7 @@ type snapshotTaker struct {
 	marshaller  *codecs.SbeGoMarshaller // currently shared as we're not reentrant (but could be here)
 	options     *Options
 	publication *aeron.Publication
+	offerFunc   func([]byte) int64
 }
 
 func newSnapshotTaker(
@@ -87,6 +88,9 @@ func (st *snapshotTaker) snapshotSession(session ClientSession) error {
 
 // Offer to our request publication
 func (st *snapshotTaker) offer(bytes []byte) int64 {
+	if st.offerFunc != nil {
+		return st.offerFunc(bytes)
+	}
 	buffer := atomic.MakeBuffer(bytes)
 	length := int32(len(bytes))
 	start := time.Now()
