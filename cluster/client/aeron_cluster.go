@@ -65,6 +65,7 @@ type AeronCluster struct {
 	connectOffer                func(*atomic.Buffer) int64
 	challengeOffer              func(*atomic.Buffer) int64
 	closeOffer                  func(*atomic.Buffer) int64
+	keepAliveOffer              func(*atomic.Buffer) int64
 	connectPoll                 func() int
 	authenticationNow           func() time.Time
 	authenticationDeadline      time.Time
@@ -298,16 +299,47 @@ func (ac *AeronCluster) Offer(buffer *atomic.Buffer, offset, length int32) int64
 	return result
 }
 
-func (ac *AeronCluster) SendKeepAlive() bool {
-	if !ac.IsConnected() {
-		return false
+// TrySendKeepAlive makes exactly one ingress offer when connected. It never
+// retries or idles. True means the publication accepted the message, not that the
+// Cluster processed it. Continue polling during leadership transitions.
+func (ac *AeronCluster) TrySendKeepAlive() bool {
+	return ac.trySendKeepAlive() > 0
+}
+
+func (ac *AeronCluster) trySendKeepAlive() int64 {
+	if !ac.IsConnected() || ac.ingressPub == nil {
+		return aeron.NotConnected
 	}
 	buf := ac.keepAliveBuffer
+	var result int64
+	if ac.keepAliveOffer != nil {
+		result = ac.keepAliveOffer(buf)
+	} else {
+		result = ac.ingressPub.Offer(buf, 0, buf.Capacity(), nil)
+	}
+	if result == aeron.NotConnected || result == aeron.PublicationClosed {
+		ac.onDisconnected()
+	} else if result == aeron.MaxPositionExceeded {
+		ac.closeLeaderPublication()
+		ac.state = clientPendingClose
+	}
+	return result
+}
+
+// SendKeepAlive makes up to three ingress offers, idling only between retryable
+// attempts. Use TrySendKeepAlive when the caller controls its own retry budget.
+func (ac *AeronCluster) SendKeepAlive() bool {
 	for i := 0; i < 3; i++ {
-		if result := ac.ingressPub.Offer(buf, 0, buf.Capacity(), nil); result >= 0 {
+		result := ac.trySendKeepAlive()
+		if result > 0 {
 			return true
 		}
-		ac.opts.IdleStrategy.Idle(0)
+		if !ac.IsConnected() || (result != aeron.BackPressured && result != aeron.AdminAction) {
+			return false
+		}
+		if i < 2 {
+			ac.opts.IdleStrategy.Idle(0)
+		}
 	}
 	return false
 }
@@ -318,26 +350,52 @@ func (ac *AeronCluster) Close() {
 			logger.Warning("cluster session close request was not sent")
 		}
 	}
+	ac.CloseLocal()
+}
+
+// CloseLocal permanently closes this client and releases its owned resources without
+// sending a Cluster session close request or any other Cluster protocol message.
+// Repeated calls are safe. It does not confirm that the remote session has closed.
+// Resource Close calls may
+// block; callers must perform cleanup outside conductor callbacks.
+func (ac *AeronCluster) CloseLocal() {
+	// Detach every resource and enter the terminal state before closing resources,
+	// since underlying Close calls can invoke callbacks that reenter this client.
+	ac.state = clientClosed
+	publications := make(map[*aeron.Publication]struct{})
 	if ac.ingressPub != nil {
-		if err := ac.ingressPub.Close(); err != nil {
-			logger.Debugf("error closing ingress publication: %v", err)
-		}
+		publications[ac.ingressPub] = struct{}{}
 		ac.ingressPub = nil
 	}
-	if ac.egressSub != nil {
-		if err := ac.egressSub.Close(); err != nil {
-			logger.Debugf("error closing egress subscription: %v", err)
-		}
-		ac.egressSub = nil
-	}
-	if ac.aeronClient != nil {
-		if err := ac.aeronClient.Close(); err != nil {
-			logger.Debugf("error closing aeron client: %v", err)
+	for _, member := range ac.memberByIdMap {
+		if member.publication != nil {
+			publications[member.publication] = struct{}{}
+			member.publication = nil
 		}
 	}
+	ac.memberByIdMap = nil
+	egressSub, aeronClient := ac.egressSub, ac.aeronClient
+	ac.egressSub, ac.aeronClient = nil, nil
+	ac.nextCorrelationID, ac.resolveResponseChannel = nil, nil
 	ac.resetAuthentication()
+	ac.supplyingCredentials = false
 	ac.nextRetryConnectTime = 0
-	ac.state = clientClosed
+
+	for publication := range publications {
+		if err := publication.Close(); err != nil {
+			logger.Warningf("error closing ingress publication: %v", err)
+		}
+	}
+	if egressSub != nil {
+		if err := egressSub.Close(); err != nil {
+			logger.Warningf("error closing egress subscription: %v", err)
+		}
+	}
+	if aeronClient != nil {
+		if err := aeronClient.Close(); err != nil {
+			logger.Warningf("error closing aeron client: %v", err)
+		}
+	}
 }
 
 func (ac *AeronCluster) updateMemberEndpoints(endpoints string) {
@@ -908,7 +966,8 @@ func (ac *AeronCluster) onSessionMessage(buffer *atomic.Buffer, offset, length i
 }
 
 // TryCloseSession makes a bounded attempt to send a close request for the
-// connected Cluster session. It never waits between offers.
+// connected Cluster session, with at most three offers in this call. It never
+// waits between offers. True does not confirm that the remote session has closed.
 func (ac *AeronCluster) TryCloseSession() bool {
 	if !ac.IsConnected() || ac.ingressPub == nil || !ac.ingressPub.IsConnected() {
 		return false
