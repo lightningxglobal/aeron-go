@@ -32,17 +32,19 @@ import (
 
 // Archive is the primary interface to the media driver for managing archiving
 type Archive struct {
-	aeron        *aeron.Aeron            // Embedded aeron
-	aeronContext *aeron.Context          // Embedded aeron context, see context.go for available wrapper functions
-	Options      *Options                // Configuration options
-	SessionID    int64                   // Allocated by the archiving media driver
-	Proxy        *Proxy                  // For outgoing protocol messages (publish/request)
-	Control      *Control                // For incoming protocol messages (subscribe/reponse)
-	Events       *RecordingEventsAdapter // For async recording events (must be enabled)
-	Listeners    *ArchiveListeners       // Per client event listeners for async callbacks
-	mtx          sync.Mutex              // To ensure no overlapped I/O on archive RPC calls
-	closed       bool                    // Protected by mtx; owned resources are released once
-	closeErr     error                   // Preserve the result for repeated Close calls
+	aeron            *aeron.Aeron            // Embedded aeron
+	aeronContext     *aeron.Context          // Embedded aeron context, see context.go for available wrapper functions
+	Options          *Options                // Configuration options
+	SessionID        int64                   // Allocated by the archiving media driver
+	Proxy            *Proxy                  // For outgoing protocol messages (publish/request)
+	Control          *Control                // For incoming protocol messages (subscribe/reponse)
+	Events           *RecordingEventsAdapter // For async recording events (must be enabled)
+	Listeners        *ArchiveListeners       // Per client event listeners for async callbacks
+	mtx              sync.Mutex              // To ensure no overlapped I/O on archive RPC calls
+	closed           bool                    // Protected by mtx; owned resources are released once
+	closeErr         error                   // Preserve the result for repeated Close calls
+	ownsAeronClient  bool
+	closeAeronClient func() error
 }
 
 // Constant values used to control behaviour of StartReplay
@@ -182,10 +184,34 @@ func AddSessionIdToChannel(channel string, sessionID int32) (string, error) {
 // You may provide your own archive Options or otherwise one will be created from defaults
 // You may provide your own aeron Context or otherwise one will be created from defaults
 func NewArchive(options *Options, context *aeron.Context) (_ *Archive, err error) {
+	if context == nil {
+		context = aeron.NewContext()
+	}
+	return newArchive(options, context, nil, true)
+}
 
-	archive := new(Archive)
-	archive.aeron = new(aeron.Aeron)
-	archive.aeronContext = context
+// NewArchiveWithSharedAeron opens an Archive session using an already
+// connected Aeron client. The returned Archive owns its request/response
+// resources and session, but never closes the supplied client.
+func NewArchiveWithSharedAeron(options *Options, context *aeron.Context, client *aeron.Aeron) (*Archive, error) {
+	if context == nil {
+		return nil, errors.New("archive shared Aeron context is nil")
+	}
+	if client == nil {
+		return nil, errors.New("archive shared Aeron client is nil")
+	}
+	return newArchive(options, context, client, false)
+}
+
+func newArchive(options *Options, context *aeron.Context, client *aeron.Aeron, ownsAeronClient bool) (_ *Archive, err error) {
+	archive := &Archive{
+		aeron:           client,
+		aeronContext:    context,
+		ownsAeronClient: ownsAeronClient,
+	}
+	if client != nil {
+		archive.closeAeronClient = client.Close
+	}
 
 	defer func() {
 		if err != nil {
@@ -252,14 +278,18 @@ func NewArchive(options *Options, context *aeron.Context) (_ *Archive, err error
 		archive.Listeners.NewSubscriptionListener = LoggingNewSubscriptionListener
 		archive.Listeners.NewPublicationListener = LoggingNewPublicationListener
 
-		archive.aeronContext.NewSubscriptionHandler(archive.Listeners.NewSubscriptionListener)
-		archive.aeronContext.NewPublicationHandler(archive.Listeners.NewPublicationListener)
+		if archive.ownsAeronClient {
+			archive.aeronContext.NewSubscriptionHandler(archive.Listeners.NewSubscriptionListener)
+			archive.aeronContext.NewPublicationHandler(archive.Listeners.NewPublicationListener)
+		}
 	}
 
-	// Connect the underlying aeron
-	archive.aeron, err = aeron.Connect(archive.aeronContext)
-	if err != nil {
-		return nil, err
+	if archive.ownsAeronClient {
+		archive.aeron, err = aeron.Connect(archive.aeronContext)
+		if err != nil {
+			return nil, err
+		}
+		archive.closeAeronClient = archive.aeron.Close
 	}
 
 	// and then the subscription, it's poller and initiate a connection
@@ -356,7 +386,7 @@ func (archive *Archive) Close() error {
 	archive.closed = true
 
 	var errs []error
-	if archive.Proxy.Publication != nil {
+	if archive.Proxy != nil && archive.Proxy.Publication != nil {
 		if err := archive.Proxy.CloseSessionRequest(); err != nil {
 			errs = append(errs, fmt.Errorf("close archive session: %w", err))
 		}
@@ -365,14 +395,14 @@ func (archive *Archive) Close() error {
 		}
 	}
 
-	if archive.Control.Subscription != nil {
+	if archive.Control != nil && archive.Control.Subscription != nil {
 		if err := archive.Control.Subscription.Close(); err != nil {
 			errs = append(errs, fmt.Errorf("close archive response subscription: %w", err))
 		}
 	}
 
-	if archive.aeron != nil {
-		if err := archive.aeron.Close(); err != nil {
+	if archive.ownsAeronClient && archive.closeAeronClient != nil {
+		if err := archive.closeAeronClient(); err != nil {
 			errs = append(errs, fmt.Errorf("close archive aeron client: %w", err))
 		}
 	}

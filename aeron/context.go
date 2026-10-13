@@ -43,6 +43,16 @@ type Context struct {
 	interServiceTo          time.Duration
 
 	idleStrategy idlestrategy.Idler
+
+	conductorThreadStartHook func() error
+}
+
+// ConductorThreadStartHook configures a callback that runs once on the
+// ClientConductor's locked OS thread before the client becomes ready. Returning
+// an error aborts Connect and prevents the conductor duty loop from starting.
+func (ctx *Context) ConductorThreadStartHook(hook func() error) *Context {
+	ctx.conductorThreadStartHook = hook
+	return ctx
 }
 
 // NewContext creates and initializes new Context for Aeron

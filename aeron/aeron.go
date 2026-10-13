@@ -16,6 +16,7 @@
 package aeron
 
 import (
+	"errors"
 	"github.com/lirm/aeron-go/aeron/atomic"
 	"time"
 
@@ -115,7 +116,16 @@ func Connect(ctx *Context) (*Aeron, error) {
 
 	aeron.conductor.errorHandler = ctx.errorHandler
 
-	aeron.conductor.Start(ctx.idleStrategy)
+	if ctx.conductorThreadStartHook == nil {
+		aeron.conductor.Start(ctx.idleStrategy)
+	} else {
+		if err = aeron.conductor.startWithHook(ctx.idleStrategy, ctx.conductorThreadStartHook); err != nil {
+			if closeErr := aeron.cncFile.Close(); closeErr != nil {
+				return nil, errors.Join(err, closeErr)
+			}
+			return nil, err
+		}
+	}
 
 	return aeron, nil
 }

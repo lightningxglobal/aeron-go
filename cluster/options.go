@@ -8,6 +8,8 @@ import (
 	"go.uber.org/zap/zapcore"
 )
 
+type ServiceDutyHook func() (workCount int, err error)
+
 type Options struct {
 	Timeout                 time.Duration      // [runtime] How long to try sending/receiving control messages
 	IdleStrategy            idlestrategy.Idler // [runtime] Idlestrategy for sending/receiving control messagesA
@@ -26,6 +28,7 @@ type Options struct {
 	ReplayStreamId          int32
 	ArchiveOptions          *archive.Options
 	LogFragmentLimit        int
+	ServiceDutyHook         ServiceDutyHook
 }
 
 func NewOptions() *Options {

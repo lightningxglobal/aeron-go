@@ -19,6 +19,7 @@ import (
 	"log"
 	"math/rand"
 	"os"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -100,7 +101,11 @@ func TestMain(m *testing.M) {
 
 	archive, err = NewArchive(options, context)
 	if err != nil || archive == nil {
-		log.Printf("archive-media-driver connection failed, skipping all archive_tests:%s", err.Error())
+		log.Printf("archive-media-driver connection failed: %s", err.Error())
+		haveArchive = false
+		if selectedArchiveLifecycleTest() {
+			os.Exit(m.Run())
+		}
 		return
 	}
 	haveArchive = true
@@ -139,6 +144,19 @@ func TestMain(m *testing.M) {
 
 	archive.Close()
 	os.Exit(result)
+}
+
+func selectedArchiveLifecycleTest() bool {
+	run := flag.Lookup("test.run")
+	if run == nil {
+		return false
+	}
+	pattern := run.Value.String()
+	return strings.Contains(pattern, "TestArchiveOwningConstructorClosesAeronClient") ||
+		strings.Contains(pattern, "TestArchiveClosePreservesFirstOwnedClientError") ||
+		strings.Contains(pattern, "TestArchiveSharedConstructorDoesNotCloseAeronClient") ||
+		strings.Contains(pattern, "TestArchiveSharedConstructorFailureCleansOnlyArchiveResources") ||
+		strings.Contains(pattern, "TestArchiveSharedAeronRealDriver")
 }
 
 // This should always pass

@@ -15,15 +15,60 @@
 package aeron
 
 import (
+	"errors"
 	"fmt"
 	"github.com/lirm/aeron-go/aeron/atomic"
 	"github.com/lirm/aeron-go/aeron/counters"
+	"github.com/lirm/aeron-go/aeron/idlestrategy"
 	"github.com/lirm/aeron-go/aeron/testdata"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/suite"
+	stdatomic "sync/atomic"
 	"testing"
 	"time"
 )
+
+func TestClientConductorRunsThreadStartHookBeforeReady(t *testing.T) {
+	var conductor ClientConductor
+	var calls stdatomic.Int32
+	var readyBeforeHook stdatomic.Bool
+	err := conductor.startWithHook(idlestrategy.Busy{}, func() error {
+		calls.Add(1)
+		if conductor.conductorRunning.Get() {
+			readyBeforeHook.Store(true)
+		}
+		return errors.New("stop before duty loop")
+	})
+	if err == nil || calls.Load() != 1 {
+		t.Fatalf("Start = %v, calls = %d; want hook error and one call", err, calls.Load())
+	}
+	if readyBeforeHook.Load() {
+		t.Fatal("conductor reported ready before thread-start hook")
+	}
+}
+
+func TestClientConductorThreadStartHookRunsOnce(t *testing.T) {
+	var conductor ClientConductor
+	var calls stdatomic.Int32
+	want := errors.New("bind failed")
+	if err := conductor.startWithHook(idlestrategy.Busy{}, func() error { calls.Add(1); return want }); !errors.Is(err, want) {
+		t.Fatalf("Start error = %v, want %v", err, want)
+	}
+	if calls.Load() != 1 {
+		t.Fatalf("hook calls = %d, want 1", calls.Load())
+	}
+}
+
+func TestClientConductorThreadStartHookFailureClosesResources(t *testing.T) {
+	var conductor ClientConductor
+	want := errors.New("affinity unavailable")
+	if err := conductor.startWithHook(idlestrategy.Busy{}, func() error { return want }); !errors.Is(err, want) {
+		t.Fatalf("Start error = %v, want original error %v", err, want)
+	}
+	if conductor.running.Get() || conductor.conductorRunning.Get() {
+		t.Fatalf("failed conductor remains active: running=%v conductorRunning=%v", conductor.running.Get(), conductor.conductorRunning.Get())
+	}
+}
 
 const (
 	StreamId1                          = int32(1002)

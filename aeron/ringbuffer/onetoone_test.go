@@ -40,6 +40,18 @@ func sourceBuffer(bytes []byte) *atomic.Buffer {
 	return atomic.MakeBuffer(bytes)
 }
 
+func TestOneToOneTrailerLengthMatchesConstruction(t *testing.T) {
+	const dataCapacity int32 = 1024
+	backing := make([]byte, dataCapacity+OneToOneTrailerLength())
+	ring, err := NewOneToOne(atomic.MakeBuffer(backing))
+	if err != nil {
+		t.Fatalf("construct one-to-one ring: %v", err)
+	}
+	if got := ring.Capacity(); got != dataCapacity {
+		t.Fatalf("capacity = %d, want %d", got, dataCapacity)
+	}
+}
+
 func TestOneToOneConstructorRejectsInvalidBuffers(t *testing.T) {
 	if _, err := NewOneToOne(nil); !errors.Is(err, ErrNilBuffer) {
 		t.Fatalf("nil buffer error = %v, want %v", err, ErrNilBuffer)

@@ -55,6 +55,10 @@ var (
 	ErrClaimReleased           = errors.New("claim was already committed or aborted")
 )
 
+// OneToOneTrailerLength returns the Agrona-compatible trailer size required
+// after the data capacity passed to NewOneToOne.
+func OneToOneTrailerLength() int32 { return oneToOneTrailerLength }
+
 // Handler receives a borrowed view of a message in the ring. The view is only
 // valid for the duration of the callback.
 type Handler func(msgTypeID int32, buffer *atomic.Buffer, index, length int32)

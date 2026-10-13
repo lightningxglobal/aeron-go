@@ -292,8 +292,26 @@ func (cc *ClientConductor) Start(idleStrategy idlestrategy.Idler) {
 	go cc.run(idleStrategy)
 }
 
+func (cc *ClientConductor) startWithHook(idleStrategy idlestrategy.Idler, hook func() error) error {
+	cc.running.Set(true)
+	started := make(chan error, 1)
+	go cc.runWithStartup(idleStrategy, hook, started)
+	return <-started
+}
+
 // run is the main execution loop of ClientConductor.
 func (cc *ClientConductor) run(idleStrategy idlestrategy.Idler) {
+	cc.runWithStartup(idleStrategy, nil, nil)
+}
+
+func (cc *ClientConductor) runWithStartup(idleStrategy idlestrategy.Idler, threadStartHook func() error, started chan<- error) {
+	startupComplete := started == nil
+	reportStartup := func(err error) {
+		if !startupComplete {
+			started <- err
+			startupComplete = true
+		}
+	}
 	now := time.Now().UnixNano()
 	cc.timeOfLastKeepalive = now
 	cc.timeOfLastCheckManagedResources = now
@@ -304,10 +322,14 @@ func (cc *ClientConductor) run(idleStrategy idlestrategy.Idler) {
 
 	// Clean exit from this particular go routine
 	defer func() {
-		if err := recover(); err != nil {
-			errStr := fmt.Sprintf("Panic: %v", err)
-			logger.Error(errStr)
-			cc.onError(errors.New(errStr))
+		if recovered := recover(); recovered != nil {
+			panicErr := fmt.Errorf("Panic: %v", recovered)
+			if !startupComplete {
+				panicErr = fmt.Errorf("client conductor thread start hook panic: %v", recovered)
+				reportStartup(panicErr)
+			}
+			logger.Error(panicErr.Error())
+			cc.onError(panicErr)
 			cc.running.Set(false)
 		}
 		cc.forceCloseResources()
@@ -316,7 +338,15 @@ func (cc *ClientConductor) run(idleStrategy idlestrategy.Idler) {
 		logger.Infof("ClientConductor done")
 	}()
 
+	if threadStartHook != nil {
+		if err := threadStartHook(); err != nil {
+			cc.running.Set(false)
+			reportStartup(err)
+			return
+		}
+	}
 	cc.conductorRunning.Set(true)
+	reportStartup(nil)
 	for cc.running.Get() {
 		workCount, err := cc.doWork()
 		if err != nil {

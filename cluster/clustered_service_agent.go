@@ -13,6 +13,7 @@
 package cluster
 
 import (
+	"errors"
 	"fmt"
 	"strconv"
 	"strings"
@@ -42,6 +43,23 @@ const (
 
 var logger = logging.MustGetLogger("cluster")
 
+type snapshotArchive interface {
+	StartReplay(int64, int64, int64, string, int32) (int64, error)
+	AddSubscription(string, int32) (*aeron.Subscription, error)
+	AddRecordedPublication(string, int32) (*aeron.Publication, error)
+	Close() error
+}
+
+type snapshotTestOps struct {
+	archiveFactory    func(*archive.Options, *aeron.Context, *aeron.Aeron) (snapshotArchive, error)
+	awaitImage        func(int32, *aeron.Subscription) aeron.Image
+	replay            func(aeron.Image) error
+	closeSubscription func(*aeron.Subscription) error
+	awaitRecordingID  func(int32) (int64, error)
+	write             func(*aeron.Publication, int64, int64) error
+	closePublication  func(*aeron.Publication) error
+}
+
 type ClusteredServiceAgent struct {
 	aeronClient              *aeron.Aeron
 	aeronCtx                 *aeron.Context
@@ -67,6 +85,7 @@ type ClusteredServiceAgent struct {
 	newSnapshotSession       func(int64, int32, string, []byte, *ClusteredServiceAgent) (*containerClientSession, error)
 	commitPosition           *counters.ReadableCounter
 	sessionMsgHdrBuffer      *atomic.Buffer
+	snapshotTestOps          *snapshotTestOps
 }
 
 func NewClusteredServiceAgent(
@@ -160,9 +179,32 @@ func (agent *ClusteredServiceAgent) StartAndRun() error {
 		return err
 	}
 	for agent.isServiceActive {
-		agent.opts.IdleStrategy.Idle(agent.DoWork())
+		workCount, err := agent.doDuty()
+		if err != nil {
+			return err
+		}
+		agent.opts.IdleStrategy.Idle(workCount)
 	}
 	return nil
+}
+
+func (agent *ClusteredServiceAgent) doDuty() (int, error) {
+	return agent.afterDuty(agent.DoWork())
+}
+
+func (agent *ClusteredServiceAgent) afterDuty(workCount int) (int, error) {
+	if agent.opts.ServiceDutyHook == nil {
+		return workCount, nil
+	}
+	hookWork, err := agent.opts.ServiceDutyHook()
+	if err != nil {
+		return workCount, err
+	}
+	if hookWork < 0 {
+		return workCount, fmt.Errorf("service duty hook returned negative work count: %d", hookWork)
+	}
+	workCount += hookWork
+	return workCount, nil
 }
 
 func (agent *ClusteredServiceAgent) OnStart() error {
@@ -242,12 +284,19 @@ func (agent *ClusteredServiceAgent) awaitRecoveryCounter() (int32, int64) {
 	}
 }
 
-func (agent *ClusteredServiceAgent) loadSnapshot(recordingId int64) error {
-	arch, err := archive.NewArchive(agent.opts.ArchiveOptions, agent.aeronCtx)
+func (agent *ClusteredServiceAgent) openSnapshotArchive() (snapshotArchive, error) {
+	if agent.snapshotTestOps != nil && agent.snapshotTestOps.archiveFactory != nil {
+		return agent.snapshotTestOps.archiveFactory(agent.opts.ArchiveOptions, agent.aeronCtx, agent.aeronClient)
+	}
+	return archive.NewArchiveWithSharedAeron(agent.opts.ArchiveOptions, agent.aeronCtx, agent.aeronClient)
+}
+
+func (agent *ClusteredServiceAgent) loadSnapshot(recordingId int64) (err error) {
+	arch, err := agent.openSnapshotArchive()
 	if err != nil {
 		return err
 	}
-	defer closeArchive(arch)
+	defer func() { err = errors.Join(err, arch.Close()) }()
 
 	channel := agent.opts.ReplayChannel
 	streamId := agent.opts.ReplayStreamId
@@ -266,10 +315,31 @@ func (agent *ClusteredServiceAgent) loadSnapshot(recordingId int64) error {
 	if err != nil {
 		return err
 	}
-	defer closeSubscription(subscription)
+	defer func() { err = errors.Join(err, agent.closeReplaySubscription(subscription)) }()
 
-	img := agent.awaitImage(int32(replaySessionId), subscription)
-	return agent.replaySnapshot(img)
+	img := agent.snapshotImage(int32(replaySessionId), subscription)
+	return agent.restoreSnapshot(img)
+}
+
+func (agent *ClusteredServiceAgent) snapshotImage(sessionID int32, subscription *aeron.Subscription) aeron.Image {
+	if agent.snapshotTestOps != nil && agent.snapshotTestOps.awaitImage != nil {
+		return agent.snapshotTestOps.awaitImage(sessionID, subscription)
+	}
+	return agent.awaitImage(sessionID, subscription)
+}
+
+func (agent *ClusteredServiceAgent) restoreSnapshot(image aeron.Image) error {
+	if agent.snapshotTestOps != nil && agent.snapshotTestOps.replay != nil {
+		return agent.snapshotTestOps.replay(image)
+	}
+	return agent.replaySnapshot(image)
+}
+
+func (agent *ClusteredServiceAgent) closeReplaySubscription(subscription *aeron.Subscription) error {
+	if agent.snapshotTestOps != nil && agent.snapshotTestOps.closeSubscription != nil {
+		return agent.snapshotTestOps.closeSubscription(subscription)
+	}
+	return subscription.Close()
 }
 
 func (agent *ClusteredServiceAgent) replaySnapshot(img aeron.Image) error {
@@ -611,41 +681,64 @@ func (agent *ClusteredServiceAgent) onMembershipChange(
 	}
 }
 
-func (agent *ClusteredServiceAgent) takeSnapshot(logPos int64, leadershipTermId int64) (int64, error) {
-	arch, err := archive.NewArchive(agent.opts.ArchiveOptions, agent.aeronCtx)
+func (agent *ClusteredServiceAgent) takeSnapshot(logPos int64, leadershipTermId int64) (recordingId int64, err error) {
+	arch, err := agent.openSnapshotArchive()
 	if err != nil {
 		return NullValue, err
 	}
-	defer closeArchive(arch)
+	defer func() { err = errors.Join(err, arch.Close()) }()
 
 	pub, err := arch.AddRecordedPublication(agent.opts.SnapshotChannel, agent.opts.SnapshotStreamId)
 	if err != nil {
 		return NullValue, err
 	}
-	defer closePublication(pub)
+	defer func() { err = errors.Join(err, agent.closeRecordedPublication(pub)) }()
 
-	recordingId, err := agent.awaitRecordingId(pub.SessionID())
+	recordingId, err = agent.snapshotRecordingID(pub.SessionID())
 	if err != nil {
 		return 0, err
 	}
+	if err = agent.writeSnapshot(pub, logPos, leadershipTermId); err != nil {
+		return 0, err
+	}
+	return recordingId, nil
+}
 
-	logger.Debugf("takeSnapshot - got recordingId: %d", recordingId)
+func (agent *ClusteredServiceAgent) snapshotRecordingID(sessionID int32) (int64, error) {
+	if agent.snapshotTestOps != nil && agent.snapshotTestOps.awaitRecordingID != nil {
+		return agent.snapshotTestOps.awaitRecordingID(sessionID)
+	}
+	return agent.awaitRecordingId(sessionID)
+}
+
+func (agent *ClusteredServiceAgent) closeRecordedPublication(publication *aeron.Publication) error {
+	if agent.snapshotTestOps != nil && agent.snapshotTestOps.closePublication != nil {
+		return agent.snapshotTestOps.closePublication(publication)
+	}
+	return publication.Close()
+}
+
+func (agent *ClusteredServiceAgent) writeSnapshot(pub *aeron.Publication, logPos int64, leadershipTermId int64) error {
+	if agent.snapshotTestOps != nil && agent.snapshotTestOps.write != nil {
+		return agent.snapshotTestOps.write(pub, logPos, leadershipTermId)
+	}
+
 	snapshotTaker := newSnapshotTaker(agent.opts, pub)
 	if err := snapshotTaker.markBegin(logPos, leadershipTermId, agent.timeUnit, agent.opts.AppVersion); err != nil {
-		return 0, err
+		return err
 	}
 	for _, session := range agent.sessions {
 		if err := snapshotTaker.snapshotSession(session); err != nil {
-			return 0, err
+			return err
 		}
 	}
 	if err := snapshotTaker.markEnd(logPos, leadershipTermId, agent.timeUnit, agent.opts.AppVersion); err != nil {
-		return 0, err
+		return err
 	}
 	agent.checkForClockTick()
 	agent.service.OnTakeSnapshot(pub)
 
-	return recordingId, nil
+	return nil
 }
 
 func (agent *ClusteredServiceAgent) awaitRecordingId(sessionId int32) (int64, error) {
@@ -713,27 +806,6 @@ func (agent *ClusteredServiceAgent) CloseClientSession(id int64) (bool, error) {
 		return true, nil
 	}
 	return false, nil
-}
-
-func closeArchive(arch *archive.Archive) {
-	err := arch.Close()
-	if err != nil {
-		logger.Errorf("error closing archive connection: %v", err)
-	}
-}
-
-func closeSubscription(sub *aeron.Subscription) {
-	err := sub.Close()
-	if err != nil {
-		logger.Errorf("error closing subscription, streamId=%d channel=%s: %v", sub.StreamID(), sub.Channel(), err)
-	}
-}
-
-func closePublication(pub *aeron.Publication) {
-	err := pub.Close()
-	if err != nil {
-		logger.Errorf("error closing publication, streamId=%d channel=%s: %v", pub.StreamID(), pub.Channel(), err)
-	}
 }
 
 func (agent *ClusteredServiceAgent) Idle(workCount int) {
