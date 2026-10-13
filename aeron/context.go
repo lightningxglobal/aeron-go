@@ -80,7 +80,10 @@ func NewContext() *Context {
 	return ctx
 }
 
-// ErrorHandler sets the error handler callback
+// ErrorHandler sets the error handler callback. Conductor handlers run synchronously
+// and serially for each client, outside its administration lock. Read-only Find
+// calls are allowed. Handlers must return before synchronously closing resources
+// or the client, or waiting for another handler. Such calls may self-deadlock.
 func (ctx *Context) ErrorHandler(handler func(error)) *Context {
 	ctx.errorHandler = handler
 	return ctx
@@ -116,24 +119,28 @@ func (ctx *Context) PublicationConnectionTimeout(to time.Duration) *Context {
 }
 
 // newSubscriptionHandler sets an optional callback for new subscriptions
+// The callback restrictions documented on ErrorHandler apply.
 func (ctx *Context) NewSubscriptionHandler(handler func(string, int32, int64)) *Context {
 	ctx.newSubscriptionHandler = handler
 	return ctx
 }
 
 // newPublicationHandler sets an optional callback for new publications
+// The callback restrictions documented on ErrorHandler apply.
 func (ctx *Context) NewPublicationHandler(handler func(string, int32, int32, int64)) *Context {
 	ctx.newPublicationHandler = handler
 	return ctx
 }
 
 // AvailableImageHandler sets an optional default callback for available image notifications
+// The callback restrictions documented on ErrorHandler apply.
 func (ctx *Context) AvailableImageHandler(handler func(Image)) *Context {
 	ctx.availableImageHandler = handler
 	return ctx
 }
 
 // UnavailableImageHandler sets an optional default callback for unavailable image notification
+// The callback restrictions documented on ErrorHandler apply.
 func (ctx *Context) UnavailableImageHandler(handler func(Image)) *Context {
 	ctx.unavailableImageHandler = handler
 	return ctx
@@ -161,6 +168,7 @@ func (ctx *Context) AwaitingIdleStrategy(idleStrategy idlestrategy.Idler) *Conte
 
 // AvailableCounterHandler sets up a callback for when a Counter is available.  This will be added to the list before
 // additional handlers are added with Aeron.AddAvailableCounterHandler.
+// The callback restrictions documented on ErrorHandler apply.
 func (ctx *Context) AvailableCounterHandler(handler AvailableCounterHandler) {
 	ctx.availableCounterHandler = handler
 }
@@ -172,6 +180,7 @@ func (ctx *Context) GetAvailableCounterHandler() AvailableCounterHandler {
 
 // UnavailableCounterHandler sets up a callback for when a Counter is unavailable.  This will be added to the list first
 // before additional handlers are added with Aeron.AddUnavailableCounterHandler.
+// The callback restrictions documented on ErrorHandler apply.
 func (ctx *Context) UnavailableCounterHandler(handler UnavailableCounterHandler) {
 	ctx.unavailableCounterHandler = handler
 }

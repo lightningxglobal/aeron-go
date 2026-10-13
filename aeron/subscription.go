@@ -138,12 +138,14 @@ func (sub *Subscription) ChannelStatusId() int32 {
 
 // Close will release all images in this subscription, send command to the driver and block waiting for response from
 // the media driver. Images will be lingered by the ClientConductor.
+// Do not call Close synchronously from a conductor handler; close after the handler returns.
 func (sub *Subscription) Close() error {
-	if sub.isClosed.CompareAndSet(false, true) {
-		images := sub.images.Empty()
-		return sub.conductor.releaseSubscription(sub.registrationID, images)
+	if conductor, ok := sub.conductor.(interface{ closeSubscription(*Subscription) error }); ok {
+		return conductor.closeSubscription(sub)
 	}
-
+	if sub.isClosed.CompareAndSet(false, true) {
+		return sub.conductor.releaseSubscription(sub.registrationID, sub.images.Empty())
+	}
 	return nil
 }
 
@@ -237,17 +239,18 @@ func (sub *Subscription) hasImage(sessionID int32) bool {
 	return false
 }
 
-//go:norace
 func (sub *Subscription) addImage(image Image) *[]Image {
 
 	images := sub.images.Get()
 
-	sub.images.Set(append(images, image))
+	next := make([]Image, len(images)+1)
+	copy(next, images)
+	next[len(images)] = image
+	sub.images.Set(next)
 
 	return &images
 }
 
-//go:norace
 func (sub *Subscription) removeImage(correlationID int64) Image {
 
 	img := sub.images.Get()
@@ -255,8 +258,11 @@ func (sub *Subscription) removeImage(correlationID int64) Image {
 		if image.CorrelationID() == correlationID {
 			logger.Debugf("Removing image %v for subscription %d", image, sub.registrationID)
 
-			img[ix] = img[len(img)-1]
-			img = img[:len(img)-1]
+			next := append([]Image(nil), img[:len(img)-1]...)
+			if ix < len(next) {
+				next[ix] = img[len(img)-1]
+			}
+			img = next
 
 			sub.images.Set(img)
 

@@ -36,7 +36,7 @@ func newTimeoutResources(t *testing.T, unclaimedReleaseError error) timeoutResou
 	meta := counters.InitAndWrapMetaData(atomic.MakeBuffer(make([]byte, 256*1024)),
 		0, 0, 0, 24*1024, 24*1024, 0)
 	proxy := new(MockDriverProxy)
-	proxy.On("ClientID").Return(int64(7))
+	proxy.On("ClientID").Return(int64(7)).Maybe()
 	cc := new(ClientConductor).Init(proxy, broadcast.NewCopyReceiver(receiver),
 		time.Hour, time.Hour, time.Hour, time.Hour, meta)
 	resources := timeoutResources{cc: cc, proxy: proxy, broadcast: bcast}
@@ -119,6 +119,7 @@ func TestClientConductorOwnTimeoutClosesResources(t *testing.T) {
 			r.broadcast.PutInt64(8, 7)
 			r.broadcast.PutInt64(1024, 16)
 			r.broadcast.PutInt64(1032, 16)
+			require.NoError(t, r.cc.reserveOwner())
 			done := make(chan struct{})
 			go func() {
 				r.cc.run(idlestrategy.Busy{})
@@ -165,7 +166,7 @@ func TestClientConductorOtherTimeoutLeavesResourcesActive(t *testing.T) {
 		assert.False(t, r.images[i].IsClosed())
 		assert.False(t, r.counters[i].IsClosed())
 	}
-	r.cc.closeAllResources(time.Now().UnixNano())
+	r.cc.closeAllResources(time.Now().UnixNano(), false)
 	r.cc.forceCloseResources()
 }
 

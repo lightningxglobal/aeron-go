@@ -29,7 +29,7 @@ import (
 )
 
 func TestClientConductorRunsThreadStartHookBeforeReady(t *testing.T) {
-	var conductor ClientConductor
+	conductor, _ := newCloseTestConductor(t)
 	var calls stdatomic.Int32
 	var readyBeforeHook stdatomic.Bool
 	err := conductor.startWithHook(idlestrategy.Busy{}, func() error {
@@ -48,7 +48,7 @@ func TestClientConductorRunsThreadStartHookBeforeReady(t *testing.T) {
 }
 
 func TestClientConductorThreadStartHookRunsOnce(t *testing.T) {
-	var conductor ClientConductor
+	conductor, _ := newCloseTestConductor(t)
 	var calls stdatomic.Int32
 	want := errors.New("bind failed")
 	if err := conductor.startWithHook(idlestrategy.Busy{}, func() error { calls.Add(1); return want }); !errors.Is(err, want) {
@@ -60,7 +60,7 @@ func TestClientConductorThreadStartHookRunsOnce(t *testing.T) {
 }
 
 func TestClientConductorThreadStartHookFailureClosesResources(t *testing.T) {
-	var conductor ClientConductor
+	conductor, _ := newCloseTestConductor(t)
 	want := errors.New("affinity unavailable")
 	if err := conductor.startWithHook(idlestrategy.Busy{}, func() error { return want }); !errors.Is(err, want) {
 		t.Fatalf("Start error = %v, want original error %v", err, want)

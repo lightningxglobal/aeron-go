@@ -57,10 +57,11 @@ func (c *Counter) Counter() *counters.AtomicCounter {
 	return c.atomicCounter
 }
 
+// Do not call Close synchronously from a conductor handler; close after the handler returns.
 func (c *Counter) Close() error {
 	if c.isClosed.CompareAndSet(false, true) {
 		if c.clientConductor != nil {
-			return c.clientConductor.releaseCounter(*c)
+			return c.clientConductor.releaseCounter(c.registrationId)
 		}
 	}
 	return nil

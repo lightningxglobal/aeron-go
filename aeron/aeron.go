@@ -133,6 +133,7 @@ func Connect(ctx *Context) (*Aeron, error) {
 }
 
 // Close will terminate client conductor and remove all publications and subscriptions from the media driver
+// Do not call Close synchronously from a conductor handler; close after the handler returns.
 func (aeron *Aeron) Close() error {
 	err := aeron.conductor.Close()
 	if nil != err {

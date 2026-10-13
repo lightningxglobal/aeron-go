@@ -151,6 +151,7 @@ func (pub *Publication) IsOriginal() bool {
 }
 
 // Close will close this publication with the driver. This is a blocking call.
+// Do not call Close synchronously from a conductor handler; close after the handler returns.
 func (pub *Publication) Close() error {
 	// FIXME Why can pub be nil?!
 	if pub != nil && pub.isClosed.CompareAndSet(false, true) {

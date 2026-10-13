@@ -32,7 +32,6 @@ import (
 	"github.com/lirm/aeron-go/aeron/driver"
 	"github.com/lirm/aeron-go/aeron/idlestrategy"
 	"github.com/lirm/aeron-go/aeron/logbuffer"
-	"github.com/lirm/aeron-go/aeron/logging"
 )
 
 var RegistrationStatus = struct {
@@ -197,7 +196,16 @@ type ClientConductor struct {
 	adminLock sync.Mutex
 
 	pendingCloses      map[int64]chan bool
-	lingeringResources chan lingerResourse
+	lingeringResources []lingerResourse
+	resourcesClosed    bool
+	ownerStarted       bool
+	finalizerClaimed   bool
+	closeDone          chan struct{}
+	closeFailed        chan struct{}
+	closeError         error
+	pendingReleases    int
+	releaseCond        *sync.Cond
+	handlerLock        sync.Mutex
 
 	onNewPublicationHandler   NewPublicationHandler
 	onNewSubscriptionHandler  NewSubscriptionHandler
@@ -246,7 +254,15 @@ func (cc *ClientConductor) Init(driverProxy DriverProxy, bcast *broadcast.CopyRe
 	cc.counterReader = ctr.NewReader(counters.ValuesBuf.Get(), counters.MetaDataBuf.Get())
 
 	cc.pendingCloses = make(map[int64]chan bool)
-	cc.lingeringResources = make(chan lingerResourse, 1024)
+	cc.lingeringResources = nil
+	cc.resourcesClosed = false
+	cc.ownerStarted = false
+	cc.finalizerClaimed = false
+	cc.pendingReleases = 0
+	cc.closeDone = make(chan struct{})
+	cc.closeFailed = make(chan struct{})
+	cc.closeError = nil
+	cc.releaseCond = sync.NewCond(&cc.adminLock)
 	cc.imageFactory = DefaultImageFactory
 
 	cc.pubs = make([]*publicationStateDefn, 0)
@@ -257,49 +273,80 @@ func (cc *ClientConductor) Init(driverProxy DriverProxy, bcast *broadcast.CopyRe
 	return cc
 }
 
-// Close will terminate the Run() goroutine body and close all active publications and subscription. Run() can
-// be restarted in a another goroutine.
+// Close stops the conductor and waits for all resource cleanup. A stopped
+// conductor cannot be restarted. Do not call Close synchronously in a conductor
+// handler; return from the handler before closing resources or the client.
 func (cc *ClientConductor) Close() (err error) {
-	logger.Debugf("Closing ClientConductor")
-
-	now := time.Now().UnixNano()
-
-	running := cc.running.Get()
-
-	cc.closeAllResources(now)
-	if running {
-		cc.driverProxy.ClientClose()
+	cc.adminLock.Lock()
+	finalize := !cc.ownerStarted && !cc.finalizerClaimed
+	if finalize {
+		cc.finalizerClaimed = true
 	}
-
-	timeoutDuration := 5 * time.Second
-	timeout := time.Now().Add(timeoutDuration)
-	for cc.conductorRunning.Get() && time.Now().Before(timeout) {
-		time.Sleep(10 * time.Millisecond)
+	cc.adminLock.Unlock()
+	completed := false
+	if finalize {
+		// This defer also completes cleanup when a teardown handler panics.
+		defer func() {
+			value := recover()
+			cc.finalize(value, !completed)
+			err = cc.finalizationError()
+		}()
 	}
-	if cc.conductorRunning.Get() {
-		msg := fmt.Sprintf("failed to stop conductor after %v", timeoutDuration)
-		logger.Warning(msg)
-		err = errors.New(msg)
+	cc.closeAllResources(time.Now().UnixNano(), true)
+	completed = true
+	if finalize {
+		return nil
 	}
-
-	logger.Debugf("Closed ClientConductor")
-	return err
+	timer := time.NewTimer(5 * time.Second)
+	defer timer.Stop()
+	select {
+	case <-cc.closeDone:
+		return nil
+	case <-cc.closeFailed:
+		return cc.finalizationError()
+	case <-timer.C:
+		return errors.New("failed to stop conductor after 5s")
+	}
 }
 
-// Start begins the main execution loop of ClientConductor on a goroutine.
+func (cc *ClientConductor) reserveOwner() error {
+	cc.adminLock.Lock()
+	defer cc.adminLock.Unlock()
+	if cc.resourcesClosed || cc.finalizerClaimed {
+		return errors.New("client conductor is closed")
+	}
+	if cc.ownerStarted {
+		return errors.New("client conductor already started")
+	}
+	cc.ownerStarted = true
+	return nil
+}
+
+// Start begins the main execution loop once. It does nothing after Close.
 func (cc *ClientConductor) Start(idleStrategy idlestrategy.Idler) {
-	cc.running.Set(true)
+	if cc.reserveOwner() != nil {
+		return
+	}
 	go cc.run(idleStrategy)
 }
 
 func (cc *ClientConductor) startWithHook(idleStrategy idlestrategy.Idler, hook func() error) error {
-	cc.running.Set(true)
+	if err := cc.reserveOwner(); err != nil {
+		return err
+	}
 	started := make(chan error, 1)
 	go cc.runWithStartup(idleStrategy, hook, started)
-	return <-started
+	err := <-started
+	if err != nil {
+		select {
+		case <-cc.closeDone:
+		case <-cc.closeFailed:
+		}
+	}
+	return err
 }
 
-// run is the main execution loop of ClientConductor.
+// run consumes ownership already reserved by Start or a direct test caller.
 func (cc *ClientConductor) run(idleStrategy idlestrategy.Idler) {
 	cc.runWithStartup(idleStrategy, nil, nil)
 }
@@ -316,64 +363,142 @@ func (cc *ClientConductor) runWithStartup(idleStrategy idlestrategy.Idler, threa
 	cc.timeOfLastKeepalive = now
 	cc.timeOfLastCheckManagedResources = now
 	cc.timeOfLastDoWork = now
-
-	// Stay on the same thread for performance
 	runtime.LockOSThread()
-
-	// Clean exit from this particular go routine
+	// Finalization is independent of panic reporting, whose handler may panic.
+	reportingReturned := false
+	defer func() { value := recover(); cc.finalize(value, !reportingReturned) }()
 	defer func() {
-		if recovered := recover(); recovered != nil {
-			panicErr := fmt.Errorf("Panic: %v", recovered)
+		if value := recover(); value != nil {
+			err := fmt.Errorf("Panic: %v", value)
 			if !startupComplete {
-				panicErr = fmt.Errorf("client conductor thread start hook panic: %v", recovered)
-				reportStartup(panicErr)
+				err = fmt.Errorf("client conductor thread start hook panic: %v", value)
+				reportStartup(err)
 			}
-			logger.Error(panicErr.Error())
-			cc.onError(panicErr)
-			cc.running.Set(false)
+			logger.Error(err.Error())
+			cc.onError(err)
 		}
-		cc.forceCloseResources()
-		cc.conductorRunning.Set(false)
-
-		logger.Infof("ClientConductor done")
+		reportingReturned = true
 	}()
-
 	if threadStartHook != nil {
 		if err := threadStartHook(); err != nil {
-			cc.running.Set(false)
 			reportStartup(err)
 			return
 		}
 	}
-	cc.conductorRunning.Set(true)
+	cc.adminLock.Lock()
+	stopping := cc.resourcesClosed
+	if !stopping {
+		cc.conductorRunning.Set(true)
+	}
+	cc.adminLock.Unlock()
+	if stopping {
+		reportStartup(errors.New("client conductor is closed"))
+		return
+	}
 	reportStartup(nil)
 	for cc.running.Get() {
-		workCount, err := cc.doWork()
+		count, err := cc.doWork()
 		if err != nil {
 			cc.onError(err)
 			return
 		}
-		idleStrategy.Idle(workCount)
+		idleStrategy.Idle(count)
 	}
 }
 
-func (cc *ClientConductor) forceCloseResources() {
-	for {
-		select {
-		case r := <-cc.lingeringResources:
-			logger.Debugf("Force closing resource: %v", r)
-			res := r.resource
-			if res != nil {
-				err := res.Close()
-				if err != nil {
-					logger.Warningf("Failed to force close resource: %v", err)
-					cc.onError(err)
-				}
+// captureHandlerPanic preserves the first panic while finishing mandatory work.
+func captureHandlerPanic(action func(), value *interface{}, panicked *bool) {
+	completed := false
+	defer func() {
+		if !completed {
+			next := recover()
+			if !*panicked {
+				*value = next
+				*panicked = true
+			} else {
+				logger.Errorf("Additional cleanup panic: %v", next)
 			}
-		default:
-			return
+		}
+	}()
+	action()
+	completed = true
+}
+
+func (cc *ClientConductor) finalize(value interface{}, panicked bool) {
+	captureHandlerPanic(func() { cc.closeAllResources(time.Now().UnixNano(), false) }, &value, &panicked)
+	cc.adminLock.Lock()
+	for cc.pendingReleases != 0 {
+		cc.releaseCond.Wait()
+	}
+	cc.adminLock.Unlock()
+	for {
+		resource, ok := cc.takeLingeringResource(0, true)
+		if !ok {
+			break
+		}
+		if resource == nil {
+			continue
+		}
+		// Finish other resources even if this physical release remains unconfirmed.
+		var closeErr error
+		captureHandlerPanic(func() { closeErr = cc.closeResource(resource) }, &value, &panicked)
+		if err := closeErr; err != nil {
+			cc.adminLock.Lock()
+			batch := releaseBatch{}
+			cc.appendErrorLocked(&batch, err)
+			cc.adminLock.Unlock()
+			captureHandlerPanic(func() { cc.invokeHandlers(&batch) }, &value, &panicked)
 		}
 	}
+	cc.adminLock.Lock()
+	cc.finalizerClaimed = true
+	cc.conductorRunning.Set(false)
+	if cc.closeError != nil {
+		close(cc.closeFailed)
+	} else {
+		close(cc.closeDone)
+	}
+	cc.adminLock.Unlock()
+	if panicked {
+		panic(value)
+	}
+}
+
+// closeResource preserves an unconfirmed release across the owner's panic
+// reporting. A resource that panics is never retried or treated as released.
+func (cc *ClientConductor) closeResource(resource io.Closer) (err error) {
+	returned := false
+	defer func() {
+		if !returned {
+			value := recover()
+			cc.adminLock.Lock()
+			if cc.closeError == nil {
+				cc.closeError = fmt.Errorf("resource Close panicked; release is unconfirmed: %v", value)
+			}
+			cc.adminLock.Unlock()
+			panic(value)
+		}
+	}()
+	err = resource.Close()
+	returned = true
+	return err
+}
+
+func (cc *ClientConductor) finalizationError() error {
+	cc.adminLock.Lock()
+	defer cc.adminLock.Unlock()
+	return cc.closeError
+}
+
+func (cc *ClientConductor) forceCloseResources() {
+	cc.adminLock.Lock()
+	if cc.finalizerClaimed {
+		cc.adminLock.Unlock()
+		return
+	}
+	cc.finalizerClaimed = true
+	cc.adminLock.Unlock()
+	cc.finalize(nil, false)
 }
 
 func (cc *ClientConductor) doWork() (int, error) {
@@ -394,12 +519,11 @@ func (cc *ClientConductor) getDriverStatus() error {
 func (cc *ClientConductor) AddPublication(channel string, streamID int32) (int64, error) {
 	logger.Debugf("AddPublication: channel=%s, streamId=%d", channel, streamID)
 
-	if err := cc.getDriverStatus(); err != nil {
-		return 0, err
-	}
-
 	cc.adminLock.Lock()
 	defer cc.adminLock.Unlock()
+	if err := cc.ensureActiveLocked(); err != nil {
+		return 0, err
+	}
 
 	now := time.Now().UnixNano()
 
@@ -420,12 +544,11 @@ func (cc *ClientConductor) AddPublication(channel string, streamID int32) (int64
 func (cc *ClientConductor) AddExclusivePublication(channel string, streamID int32) (int64, error) {
 	logger.Debugf("AddExclusivePublication: channel=%s, streamId=%d", channel, streamID)
 
-	if err := cc.getDriverStatus(); err != nil {
-		return 0, err
-	}
-
 	cc.adminLock.Lock()
 	defer cc.adminLock.Unlock()
+	if err := cc.ensureActiveLocked(); err != nil {
+		return 0, err
+	}
 
 	now := time.Now().UnixNano()
 
@@ -480,34 +603,39 @@ func (cc *ClientConductor) FindPublication(registrationID int64) (*Publication, 
 }
 
 func (cc *ClientConductor) releasePublication(regID int64) error {
-	logger.Debugf("ReleasePublication: regID=%d", regID)
+	cc.adminLock.Lock()
+	batch := releaseBatch{}
+	err := cc.releasePublicationLocked(regID, time.Now().UnixNano(), &batch)
+	cc.registerReleaseLocked(&batch)
+	cc.adminLock.Unlock()
+	cc.executeRelease(&batch)
+	return err
+}
 
-	if err := cc.getDriverStatus(); err != nil {
+func (cc *ClientConductor) releasePublicationLocked(regID int64, now int64, batch *releaseBatch) error {
+	for i, pub := range cc.pubs {
+		if pub == nil || pub.regID != regID {
+			continue
+		}
+		last := len(cc.pubs) - 1
+		cc.pubs[i] = cc.pubs[last]
+		cc.pubs[last] = nil
+		cc.pubs = cc.pubs[:last]
+		if pub.publication != nil {
+			pub.publication.isClosed.Set(true)
+		}
+		if pub.buffers == nil {
+			return nil
+		}
+		err := cc.getDriverStatus()
+		if err == nil {
+			err = cc.driverProxy.RemovePublication(regID)
+		}
+		if pub.buffers.DecRef() == 0 {
+			batch.resources = append(batch.resources, lingerResourse{now, pub.buffers})
+		}
 		return err
 	}
-
-	cc.adminLock.Lock()
-	defer cc.adminLock.Unlock()
-
-	now := time.Now().UnixNano()
-
-	pubcnt := len(cc.pubs)
-	for i, pub := range cc.pubs {
-		if pub != nil && pub.regID == regID {
-			if err := cc.driverProxy.RemovePublication(regID); err != nil {
-				return err
-			}
-
-			cc.pubs[i] = cc.pubs[pubcnt-1]
-			cc.pubs[pubcnt-1] = nil
-			pubcnt--
-
-			if pub.buffers.DecRef() == 0 {
-				cc.lingeringResources <- lingerResourse{now, pub.buffers}
-			}
-		}
-	}
-	cc.pubs = cc.pubs[:pubcnt]
 	return nil
 }
 
@@ -523,12 +651,11 @@ func (cc *ClientConductor) AddSubscriptionWithHandlers(channel string, streamID 
 	onAvailableImage AvailableImageHandler, onUnavailableImage UnavailableImageHandler) (int64, error) {
 	logger.Debugf("AddSubscription: channel=%s, streamId=%d", channel, streamID)
 
-	if err := cc.getDriverStatus(); err != nil {
-		return 0, err
-	}
-
 	cc.adminLock.Lock()
 	defer cc.adminLock.Unlock()
+	if err := cc.ensureActiveLocked(); err != nil {
+		return 0, err
+	}
 
 	now := time.Now().UnixNano()
 
@@ -580,79 +707,107 @@ func timeoutExceeded(timeOfRegistration int64, driverTimeoutNs int64) error {
 	return nil
 }
 
-func (cc *ClientConductor) releaseSubscription(regID int64, images []Image) error {
-	logger.Debugf("ReleaseSubscription: regID=%d", regID)
-
-	if err := cc.getDriverStatus(); err != nil {
-		return err
-	}
-
+func (cc *ClientConductor) closeSubscription(sub *Subscription) error {
 	cc.adminLock.Lock()
-	defer cc.adminLock.Unlock()
+	batch := releaseBatch{}
+	sub.isClosed.Set(true)
+	err := cc.releaseSubscriptionLocked(sub.registrationID, time.Now().UnixNano(), &batch)
+	cc.registerReleaseLocked(&batch)
+	cc.adminLock.Unlock()
+	cc.executeRelease(&batch)
+	return err
+}
 
-	now := time.Now().UnixNano()
-
-	subcnt := len(cc.subs)
-	for i, sub := range cc.subs {
-		if sub != nil && sub.regID == regID {
-			if logger.IsEnabledFor(logging.DEBUG) {
-				logger.Debugf("Removing subscription: %d; %v", regID, images)
-			}
-
-			if err := cc.driverProxy.RemoveSubscription(regID); err != nil {
-				return err
-			}
-
-			cc.subs[i] = cc.subs[subcnt-1]
-			cc.subs[subcnt-1] = nil
-			subcnt--
-			var handler func(Image)
-			if sub.subscription != nil {
-				handler = sub.subscription.UnavailableImageHandler()
-			}
-
-			for i := range images {
-				image := images[i]
-				if handler != nil {
-					handler(image)
-				}
-				cc.lingeringResources <- lingerResourse{now, image}
-			}
+// releaseSubscription retains the ReceivingConductor interface; ClientConductor
+// subscriptions transfer their images through closeSubscription under adminLock.
+func (cc *ClientConductor) releaseSubscription(regID int64, images []Image) error {
+	cc.adminLock.Lock()
+	batch := releaseBatch{}
+	var handler UnavailableImageHandler
+	for _, sub := range cc.subs {
+		if sub != nil && sub.regID == regID && sub.subscription != nil {
+			handler = sub.subscription.UnavailableImageHandler()
+			break
 		}
 	}
-	cc.subs = cc.subs[:subcnt]
+	now := time.Now().UnixNano()
+	err := cc.releaseSubscriptionLocked(regID, now, &batch)
+	for _, img := range images {
+		image := img
+		if err == nil && handler != nil {
+			batch.actions = append(batch.actions, func() { handler(image) })
+		}
+		batch.resources = append(batch.resources, lingerResourse{now, image})
+	}
+	cc.registerReleaseLocked(&batch)
+	cc.adminLock.Unlock()
+	cc.executeRelease(&batch)
+	return err
+}
+
+func (cc *ClientConductor) releaseSubscriptionLocked(regID int64, now int64, batch *releaseBatch) error {
+	for i, sub := range cc.subs {
+		if sub == nil || sub.regID != regID {
+			continue
+		}
+		last := len(cc.subs) - 1
+		cc.subs[i] = cc.subs[last]
+		cc.subs[last] = nil
+		cc.subs = cc.subs[:last]
+		if sub.subscription == nil {
+			return nil
+		}
+		subscription := sub.subscription
+		subscription.isClosed.Set(true)
+		images := subscription.images.Empty()
+		err := cc.getDriverStatus()
+		if err == nil {
+			err = cc.driverProxy.RemoveSubscription(regID)
+		}
+		for _, img := range images {
+			image := img
+			if handler := subscription.UnavailableImageHandler(); err == nil && handler != nil {
+				batch.actions = append(batch.actions, func() { handler(image) })
+			}
+			batch.resources = append(batch.resources, lingerResourse{now, image})
+		}
+		return err
+	}
 	return nil
 }
 
-func (cc *ClientConductor) releaseCounter(counter Counter) error {
-	logger.Debugf("releaseCounter: regId=%d", counter.RegistrationId())
+func (cc *ClientConductor) releaseCounter(registrationID int64) error {
+	cc.adminLock.Lock()
+	defer cc.adminLock.Unlock()
+	return cc.releaseCounterLocked(registrationID)
+}
 
+func (cc *ClientConductor) releaseCounterLocked(registrationID int64) error {
+	counter, ok := cc.counters[registrationID]
+	if !ok {
+		return nil
+	}
+	delete(cc.counters, registrationID)
+	if counter == nil || counter.counter == nil {
+		return nil
+	}
+	counter.counter.isClosed.Set(true)
 	if err := cc.getDriverStatus(); err != nil {
 		return err
 	}
-
-	cc.adminLock.Lock()
-	defer cc.adminLock.Unlock()
-
-	registrationId := counter.RegistrationId()
-	if _, ok := cc.counters[registrationId]; ok {
-		delete(cc.counters, registrationId)
-		_, err := cc.driverProxy.RemoveCounter(registrationId)
-		return err
-	}
-	return nil
+	_, err := cc.driverProxy.RemoveCounter(registrationID)
+	return err
 }
 
 // AddDestination sends the add destination command through the driver proxy
 func (cc *ClientConductor) AddDestination(registrationID int64, endpointChannel string) error {
 	logger.Debugf("AddDestination: regID=%d endpointChannel=%s", registrationID, endpointChannel)
 
-	if err := cc.getDriverStatus(); err != nil {
-		return err
-	}
-
 	cc.adminLock.Lock()
 	defer cc.adminLock.Unlock()
+	if err := cc.ensureActiveLocked(); err != nil {
+		return err
+	}
 
 	_, err := cc.driverProxy.AddDestination(registrationID, endpointChannel)
 	return err
@@ -662,12 +817,11 @@ func (cc *ClientConductor) AddDestination(registrationID int64, endpointChannel 
 func (cc *ClientConductor) RemoveDestination(registrationID int64, endpointChannel string) error {
 	logger.Debugf("RemoveDestination: regID=%d endpointChannel=%s", registrationID, endpointChannel)
 
-	if err := cc.getDriverStatus(); err != nil {
-		return err
-	}
-
 	cc.adminLock.Lock()
 	defer cc.adminLock.Unlock()
+	if err := cc.ensureActiveLocked(); err != nil {
+		return err
+	}
 
 	_, err := cc.driverProxy.RemoveDestination(registrationID, endpointChannel)
 	return err
@@ -677,12 +831,11 @@ func (cc *ClientConductor) RemoveDestination(registrationID int64, endpointChann
 func (cc *ClientConductor) AddRcvDestination(registrationID int64, endpointChannel string) error {
 	logger.Debugf("AddRcvDestination: regID=%d endpointChannel=%s", registrationID, endpointChannel)
 
-	if err := cc.getDriverStatus(); err != nil {
-		return err
-	}
-
 	cc.adminLock.Lock()
 	defer cc.adminLock.Unlock()
+	if err := cc.ensureActiveLocked(); err != nil {
+		return err
+	}
 
 	_, err := cc.driverProxy.AddRcvDestination(registrationID, endpointChannel)
 	return err
@@ -692,12 +845,11 @@ func (cc *ClientConductor) AddRcvDestination(registrationID int64, endpointChann
 func (cc *ClientConductor) RemoveRcvDestination(registrationID int64, endpointChannel string) error {
 	logger.Debugf("RemoveRcvDestination: regID=%d endpointChannel=%s", registrationID, endpointChannel)
 
-	if err := cc.getDriverStatus(); err != nil {
-		return err
-	}
-
 	cc.adminLock.Lock()
 	defer cc.adminLock.Unlock()
+	if err := cc.ensureActiveLocked(); err != nil {
+		return err
+	}
 
 	_, err := cc.driverProxy.RemoveRcvDestination(registrationID, endpointChannel)
 	return err
@@ -707,9 +859,6 @@ func (cc *ClientConductor) AddCounter(typeId int32, keyBuffer *atomic.Buffer, ke
 	labelBuffer *atomic.Buffer, labelOffset int32, labelLength int32) (int64, error) {
 	logger.Debugf("AddCounter: typeId=%d", typeId)
 
-	if err := cc.getDriverStatus(); err != nil {
-		return 0, err
-	}
 	if keyLength < 0 || keyLength > ctr.MaxKeyLength {
 		return 0, fmt.Errorf("key length out of bounds: %d", keyLength)
 	}
@@ -718,6 +867,9 @@ func (cc *ClientConductor) AddCounter(typeId int32, keyBuffer *atomic.Buffer, ke
 	}
 	cc.adminLock.Lock()
 	defer cc.adminLock.Unlock()
+	if err := cc.ensureActiveLocked(); err != nil {
+		return 0, err
+	}
 
 	now := time.Now().UnixNano()
 
@@ -736,14 +888,14 @@ func (cc *ClientConductor) AddCounter(typeId int32, keyBuffer *atomic.Buffer, ke
 func (cc *ClientConductor) AddCounterByLabel(typeId int32, label string) (int64, error) {
 	logger.Debugf("AddCounterByLabel: typeId=%d, label=%s", typeId, label)
 
-	if err := cc.getDriverStatus(); err != nil {
-		return 0, err
-	}
 	if int32(len(label)) > ctr.MaxLabelLength {
 		return 0, fmt.Errorf("label length out of bounds: %d", len(label))
 	}
 	cc.adminLock.Lock()
 	defer cc.adminLock.Unlock()
+	if err := cc.ensureActiveLocked(); err != nil {
+		return 0, err
+	}
 
 	now := time.Now().UnixNano()
 
@@ -862,10 +1014,14 @@ func (cc *ClientConductor) OnNewPublication(streamID int32, sessionID int32, pos
 		streamID, sessionID, posLimitCounterID, channelStatusIndicatorID, logFileName, regID, origRegID)
 
 	cc.adminLock.Lock()
-	defer cc.adminLock.Unlock()
+	batch := releaseBatch{}
+	defer func() { cc.registerReleaseLocked(&batch); cc.adminLock.Unlock(); cc.executeRelease(&batch) }()
+	if cc.resourcesClosed {
+		return
+	}
 
 	for _, pubDef := range cc.pubs {
-		if pubDef.regID == regID {
+		if pubDef != nil && pubDef.regID == regID {
 			pubDef.status = RegistrationStatus.RegisteredMediaDriver
 			pubDef.sessionID = sessionID
 			pubDef.posLimitCounterID = posLimitCounterID
@@ -877,7 +1033,8 @@ func (cc *ClientConductor) OnNewPublication(streamID int32, sessionID int32, pos
 			logger.Debugf("Updated publication: %v", pubDef)
 
 			if cc.onNewPublicationHandler != nil {
-				cc.onNewPublicationHandler(pubDef.channel, streamID, sessionID, regID)
+				handler, channel := cc.onNewPublicationHandler, pubDef.channel
+				batch.actions = append(batch.actions, func() { handler(channel, streamID, sessionID, regID) })
 			}
 		}
 	}
@@ -891,10 +1048,14 @@ func (cc *ClientConductor) OnNewExclusivePublication(streamID int32, sessionID i
 		streamID, sessionID, posLimitCounterID, channelStatusIndicatorID, logFileName, regID, origRegID)
 
 	cc.adminLock.Lock()
-	defer cc.adminLock.Unlock()
+	batch := releaseBatch{}
+	defer func() { cc.registerReleaseLocked(&batch); cc.adminLock.Unlock(); cc.executeRelease(&batch) }()
+	if cc.resourcesClosed {
+		return
+	}
 
 	for _, pubDef := range cc.pubs {
-		if pubDef.regID == regID {
+		if pubDef != nil && pubDef.regID == regID {
 			pubDef.status = RegistrationStatus.RegisteredMediaDriver
 			pubDef.sessionID = sessionID
 			pubDef.posLimitCounterID = posLimitCounterID
@@ -906,7 +1067,8 @@ func (cc *ClientConductor) OnNewExclusivePublication(streamID int32, sessionID i
 			logger.Debugf("Updated publication: %v", pubDef)
 
 			if cc.onNewPublicationHandler != nil {
-				cc.onNewPublicationHandler(pubDef.channel, streamID, sessionID, regID)
+				handler, channel := cc.onNewPublicationHandler, pubDef.channel
+				batch.actions = append(batch.actions, func() { handler(channel, streamID, sessionID, regID) })
 			}
 		}
 	}
@@ -917,15 +1079,20 @@ func (cc *ClientConductor) OnAvailableCounter(registrationId int64, counterId in
 		registrationId, counterId)
 
 	cc.adminLock.Lock()
-	defer cc.adminLock.Unlock()
+	batch := releaseBatch{}
+	defer func() { cc.registerReleaseLocked(&batch); cc.adminLock.Unlock(); cc.executeRelease(&batch) }()
+	if cc.resourcesClosed {
+		return
+	}
 
 	counterDef, ok := cc.counters[registrationId]
-	if ok && counterDef.status == RegistrationStatus.AwaitingMediaDriver {
+	if ok && counterDef != nil && counterDef.status == RegistrationStatus.AwaitingMediaDriver {
 		counterDef.counterId = counterId
 		counterDef.status = RegistrationStatus.RegisteredMediaDriver
 	}
 	for _, handler := range cc.availableCounterHandlers {
-		handler.handler.Handle(cc.counterReader, registrationId, counterId)
+		h := handler.handler
+		batch.actions = append(batch.actions, func() { h.Handle(cc.counterReader, registrationId, counterId) })
 	}
 }
 
@@ -934,10 +1101,15 @@ func (cc *ClientConductor) OnUnavailableCounter(registrationId int64, counterId 
 		registrationId, counterId)
 
 	cc.adminLock.Lock()
-	defer cc.adminLock.Unlock()
+	batch := releaseBatch{}
+	defer func() { cc.registerReleaseLocked(&batch); cc.adminLock.Unlock(); cc.executeRelease(&batch) }()
+	if cc.resourcesClosed {
+		return
+	}
 
 	for _, handler := range cc.unavailableCounterHandlers {
-		handler.handler.Handle(cc.counterReader, registrationId, counterId)
+		h := handler.handler
+		batch.actions = append(batch.actions, func() { h.Handle(cc.counterReader, registrationId, counterId) })
 	}
 }
 
@@ -947,7 +1119,7 @@ func (cc *ClientConductor) OnClientTimeout(clientID int64) {
 	if clientID == cc.driverProxy.ClientID() {
 		errStr := fmt.Sprintf("OnClientTimeout for ClientID:%d", clientID)
 		cc.onError(errors.New(errStr))
-		cc.closeAllResources(time.Now().UnixNano())
+		cc.closeAllResources(time.Now().UnixNano(), false)
 	}
 }
 
@@ -956,18 +1128,23 @@ func (cc *ClientConductor) OnSubscriptionReady(correlationID int64, channelStatu
 		correlationID, channelStatusIndicatorID)
 
 	cc.adminLock.Lock()
-	defer cc.adminLock.Unlock()
+	batch := releaseBatch{}
+	defer func() { cc.registerReleaseLocked(&batch); cc.adminLock.Unlock(); cc.executeRelease(&batch) }()
+	if cc.resourcesClosed {
+		return
+	}
 
 	for _, sub := range cc.subs {
 
-		if sub.regID == correlationID {
+		if sub != nil && sub.regID == correlationID {
 			sub.status = RegistrationStatus.RegisteredMediaDriver
 			sub.subscription = NewSubscription(
 				cc, sub.channel, correlationID, sub.streamID, channelStatusIndicatorID,
 				sub.availableImageHandler, sub.unavailableImageHandler)
 
 			if cc.onNewSubscriptionHandler != nil {
-				cc.onNewSubscriptionHandler(sub.channel, sub.streamID, correlationID)
+				handler, channel, streamID := cc.onNewSubscriptionHandler, sub.channel, sub.streamID
+				batch.actions = append(batch.actions, func() { handler(channel, streamID, correlationID) })
 			}
 		}
 	}
@@ -986,19 +1163,22 @@ func DefaultImageFactory(sessionID int32, corrID int64, logFilename string, subR
 	return image
 }
 
-//go:norace
 func (cc *ClientConductor) OnAvailableImage(streamID int32, sessionID int32, logFilename string, sourceIdentity string,
 	subscriberPositionID int32, subsRegID int64, corrID int64) {
 	logger.Debugf("OnAvailableImage: streamId=%d, sessionId=%d, logFilename=%s, sourceIdentity=%s, subsRegID=%d, corrID=%d",
 		streamID, sessionID, logFilename, sourceIdentity, subsRegID, corrID)
 
 	cc.adminLock.Lock()
-	defer cc.adminLock.Unlock()
+	batch := releaseBatch{}
+	defer func() { cc.registerReleaseLocked(&batch); cc.adminLock.Unlock(); cc.executeRelease(&batch) }()
+	if cc.resourcesClosed {
+		return
+	}
 
 	for _, sub := range cc.subs {
 
 		// if sub.streamID == streamID && sub.subscription != nil {
-		if sub.subscription != nil {
+		if sub != nil && sub.subscription != nil && !sub.subscription.IsClosed() {
 			// logger.Debugf("OnAvailableImage: sub.regID=%d subsRegID=%d corrID=%d %#v", sub.regID, subsRegID, corrID, sub)
 			if sub.regID == subsRegID {
 				image := cc.imageFactory(sessionID, corrID, logFilename, sub.regID, sourceIdentity,
@@ -1007,7 +1187,7 @@ func (cc *ClientConductor) OnAvailableImage(streamID int32, sessionID int32, log
 				sub.subscription.addImage(image)
 
 				if handler := sub.subscription.AvailableImageHandler(); handler != nil {
-					handler(image)
+					batch.actions = append(batch.actions, func() { handler(image) })
 				}
 			}
 		}
@@ -1018,16 +1198,22 @@ func (cc *ClientConductor) OnUnavailableImage(corrID int64, subscriptionRegistra
 	logger.Debugf("OnUnavailableImage: corrID=%d subscriptionRegistrationID=%d", corrID, subscriptionRegistrationID)
 
 	cc.adminLock.Lock()
-	defer cc.adminLock.Unlock()
+	batch := releaseBatch{}
+	defer func() { cc.registerReleaseLocked(&batch); cc.adminLock.Unlock(); cc.executeRelease(&batch) }()
+	if cc.resourcesClosed {
+		return
+	}
 
 	for _, sub := range cc.subs {
-		if sub.regID == subscriptionRegistrationID {
-			if sub.subscription != nil {
+		if sub != nil && sub.regID == subscriptionRegistrationID {
+			if sub != nil && sub.subscription != nil && !sub.subscription.IsClosed() {
 				image := sub.subscription.removeImage(corrID)
-				if handler := sub.subscription.UnavailableImageHandler(); handler != nil {
-					handler(image)
+				if handler := sub.subscription.UnavailableImageHandler(); image != nil && handler != nil {
+					batch.actions = append(batch.actions, func() { handler(image) })
 				}
-				cc.lingeringResources <- lingerResourse{time.Now().UnixNano(), image}
+				if image != nil {
+					batch.resources = append(batch.resources, lingerResourse{time.Now().UnixNano(), image})
+				}
 				runtime.KeepAlive(image)
 			}
 		}
@@ -1046,19 +1232,23 @@ func (cc *ClientConductor) OnChannelEndpointError(corrID int64, errorMessage str
 	logger.Debugf("OnChannelEndpointError: correlationID=%d, errorMessage=%s", corrID, errorMessage)
 
 	cc.adminLock.Lock()
-	defer cc.adminLock.Unlock()
+	batch := releaseBatch{}
+	defer func() { cc.registerReleaseLocked(&batch); cc.adminLock.Unlock(); cc.executeRelease(&batch) }()
+	if cc.resourcesClosed {
+		return
+	}
 
 	statusIndicatorId := int32(corrID)
 
 	for _, pubDef := range cc.pubs {
-		if pubDef.publication != nil && pubDef.publication.ChannelStatusID() == statusIndicatorId {
-			cc.onError(fmt.Errorf(errorMessage))
+		if pubDef != nil && pubDef.publication != nil && pubDef.publication.ChannelStatusID() == statusIndicatorId {
+			cc.appendErrorLocked(&batch, errors.New(errorMessage))
 		}
 	}
 
 	for _, subDef := range cc.subs {
-		if subDef.subscription != nil && subDef.subscription.ChannelStatusId() == statusIndicatorId {
-			cc.onError(fmt.Errorf(errorMessage))
+		if subDef != nil && subDef.subscription != nil && subDef.subscription.ChannelStatusId() == statusIndicatorId {
+			cc.appendErrorLocked(&batch, errors.New(errorMessage))
 		}
 	}
 }
@@ -1069,7 +1259,7 @@ func (cc *ClientConductor) OnErrorResponse(corrID int64, errorCode int32, errorM
 	cc.adminLock.Lock()
 	defer cc.adminLock.Unlock()
 
-	if counterDef, ok := cc.counters[corrID]; ok {
+	if counterDef, ok := cc.counters[corrID]; ok && counterDef != nil {
 		counterDef.status = RegistrationStatus.ErroredMediaDriver
 		counterDef.errorCode = errorCode
 		counterDef.errorMessage = errorMessage
@@ -1077,7 +1267,7 @@ func (cc *ClientConductor) OnErrorResponse(corrID int64, errorCode int32, errorM
 	}
 
 	for _, pubDef := range cc.pubs {
-		if pubDef.regID == corrID {
+		if pubDef != nil && pubDef.regID == corrID {
 			pubDef.status = RegistrationStatus.ErroredMediaDriver
 			pubDef.errorCode = errorCode
 			pubDef.errorMessage = errorMessage
@@ -1086,7 +1276,7 @@ func (cc *ClientConductor) OnErrorResponse(corrID int64, errorCode int32, errorM
 	}
 
 	for _, subDef := range cc.subs {
-		if subDef.regID == corrID {
+		if subDef != nil && subDef.regID == corrID {
 			subDef.status = RegistrationStatus.ErroredMediaDriver
 			subDef.errorCode = errorCode
 			subDef.errorMessage = errorMessage
@@ -1100,7 +1290,7 @@ func (cc *ClientConductor) onHeartbeatCheckTimeouts() (int, error) {
 	now := time.Now().UnixNano()
 
 	if now > (cc.timeOfLastDoWork + cc.interServiceTimeoutNs) {
-		cc.closeAllResources(now)
+		cc.closeAllResources(now, false)
 
 		return 0, fmt.Errorf("timeout between service calls over %d ms (%d > %d + %d) (%d)",
 			cc.interServiceTimeoutNs/time.Millisecond.Nanoseconds(),
@@ -1127,7 +1317,7 @@ func (cc *ClientConductor) onHeartbeatCheckTimeouts() (int, error) {
 			if ctrErr == nil && registrationID == cc.driverProxy.ClientID() {
 				cc.heartbeatTimestamp.Set(now / time.Millisecond.Nanoseconds())
 			} else {
-				cc.closeAllResources(now)
+				cc.closeAllResources(now, false)
 				return 0, fmt.Errorf("client heartbeat timestamp not active")
 			}
 		} else {
@@ -1158,30 +1348,15 @@ func (cc *ClientConductor) onHeartbeatCheckTimeouts() (int, error) {
 }
 
 func (cc *ClientConductor) onCheckManagedResources(now int64) {
-	moreToCheck := true
-	for moreToCheck {
-		select {
-		case r := <-cc.lingeringResources:
-			logger.Debugf("Resource to linger: %v", r)
-			if cc.resourceLingerTimeoutNs < now-r.lastTime {
-				res := r.resource
-				logger.Debugf("lingering resource expired(%dms old): %v",
-					(now-r.lastTime)/time.Millisecond.Nanoseconds(), res)
-				if res != nil {
-					err := res.Close()
-					if err != nil {
-						logger.Warningf("Failed to close lingering resource: %v", err)
-						cc.onError(err)
-					}
-				}
-			} else {
-				// The assumption is that resources are queued in order
-				moreToCheck = false
-				// FIXME ..and we're breaking it here, but since there is no peek...
-				cc.lingeringResources <- r
+	for {
+		resource, ok := cc.takeLingeringResource(now, false)
+		if !ok {
+			return
+		}
+		if resource != nil {
+			if err := cc.closeResource(resource); err != nil {
+				cc.onError(err)
 			}
-		default:
-			moreToCheck = false
 		}
 	}
 }
@@ -1194,55 +1369,131 @@ func (cc *ClientConductor) CounterReader() *ctr.Reader {
 	return cc.counterReader
 }
 
-func (cc *ClientConductor) closeAllResources(now int64) {
-	var err error
-	if cc.running.CompareAndSet(true, false) {
-		// Release removes entries by swapping in the last element.
-		for i := len(cc.pubs) - 1; i >= 0; i-- {
-			pub := cc.pubs[i]
-			if pub == nil {
-				continue
-			}
-			if pub.publication != nil {
-				err = pub.publication.Close()
-			} else if pub.buffers != nil {
-				err = cc.releasePublication(pub.regID)
-			} else {
-				continue
-			}
-			if err != nil {
-				cc.onError(err)
-			}
-		}
-		cc.pubs = nil
+type releaseBatch struct {
+	actions      []func()
+	resources    []lingerResourse
+	notifyDriver bool
+}
 
-		for i := len(cc.subs) - 1; i >= 0; i-- {
-			sub := cc.subs[i]
-			if sub != nil && sub.subscription != nil {
-				err = sub.subscription.Close()
-				if err != nil {
-					cc.onError(err)
-				}
-			}
-		}
-		cc.subs = nil
-
-		for _, counterDef := range cc.counters {
-			if counterDef != nil && counterDef.counter != nil {
-				err = counterDef.counter.Close()
-				if err != nil {
-					cc.onError(err)
-				}
-			}
-		}
-		cc.counters = nil
+func (cc *ClientConductor) registerReleaseLocked(batch *releaseBatch) {
+	if len(batch.actions) > 0 || len(batch.resources) > 0 || batch.notifyDriver {
+		cc.pendingReleases++
 	}
 }
 
-func (cc *ClientConductor) onError(err error) {
-	if cc.errorHandler != nil {
-		cc.errorHandler(err)
-	} else {
-		log.Fatal(err)
+func (cc *ClientConductor) executeRelease(batch *releaseBatch) {
+	if len(batch.actions) == 0 && len(batch.resources) == 0 && !batch.notifyDriver {
+		return
 	}
+	defer cc.finishRelease(batch)
+	if batch.notifyDriver {
+		defer func() { _ = cc.driverProxy.ClientClose() }()
+	}
+	cc.invokeHandlers(batch)
+}
+
+func (cc *ClientConductor) finishRelease(batch *releaseBatch) {
+	cc.adminLock.Lock()
+	cc.lingeringResources = append(cc.lingeringResources, batch.resources...)
+	cc.pendingReleases--
+	cc.releaseCond.Broadcast()
+	cc.adminLock.Unlock()
+}
+
+func (cc *ClientConductor) invokeHandlers(batch *releaseBatch) {
+	if len(batch.actions) == 0 {
+		return
+	}
+	cc.handlerLock.Lock()
+	defer cc.handlerLock.Unlock()
+	for _, action := range batch.actions {
+		action()
+	}
+}
+
+func (cc *ClientConductor) appendErrorLocked(batch *releaseBatch, err error) {
+	if err == nil {
+		return
+	}
+	handler := cc.errorHandler
+	batch.actions = append(batch.actions, func() {
+		if handler != nil {
+			handler(err)
+		} else {
+			log.Fatal(err)
+		}
+	})
+}
+
+func (cc *ClientConductor) closeAllResources(now int64, notifyDriver bool) bool {
+	cc.adminLock.Lock()
+	if cc.resourcesClosed {
+		cc.adminLock.Unlock()
+		return false
+	}
+	cc.resourcesClosed = true
+	cc.running.Set(false)
+	batch := releaseBatch{notifyDriver: notifyDriver}
+	for len(cc.pubs) > 0 {
+		pub := cc.pubs[len(cc.pubs)-1]
+		if pub == nil {
+			cc.pubs = cc.pubs[:len(cc.pubs)-1]
+			continue
+		}
+		cc.appendErrorLocked(&batch, cc.releasePublicationLocked(pub.regID, now, &batch))
+	}
+	cc.pubs = nil
+	for len(cc.subs) > 0 {
+		sub := cc.subs[len(cc.subs)-1]
+		if sub == nil {
+			cc.subs = cc.subs[:len(cc.subs)-1]
+			continue
+		}
+		cc.appendErrorLocked(&batch, cc.releaseSubscriptionLocked(sub.regID, now, &batch))
+	}
+	cc.subs = nil
+	for id := range cc.counters {
+		cc.appendErrorLocked(&batch, cc.releaseCounterLocked(id))
+	}
+	cc.counters = nil
+	cc.registerReleaseLocked(&batch)
+	cc.adminLock.Unlock()
+	cc.executeRelease(&batch)
+	return true
+}
+
+func (cc *ClientConductor) onError(err error) {
+	cc.adminLock.Lock()
+	batch := releaseBatch{}
+	cc.appendErrorLocked(&batch, err)
+	cc.registerReleaseLocked(&batch)
+	cc.adminLock.Unlock()
+	cc.executeRelease(&batch)
+}
+
+// takeLingeringResource transfers one resource at a time so a notification panic
+// cannot discard ownership of resources not yet processed.
+func (cc *ClientConductor) takeLingeringResource(now int64, force bool) (io.Closer, bool) {
+	cc.adminLock.Lock()
+	defer cc.adminLock.Unlock()
+	for i, r := range cc.lingeringResources {
+		if force || cc.resourceLingerTimeoutNs < now-r.lastTime {
+			copy(cc.lingeringResources[i:], cc.lingeringResources[i+1:])
+			last := len(cc.lingeringResources) - 1
+			cc.lingeringResources[last] = lingerResourse{}
+			cc.lingeringResources = cc.lingeringResources[:last]
+			if last == 0 {
+				cc.lingeringResources = nil
+			}
+			return r.resource, true
+		}
+	}
+	return nil, false
+}
+
+func (cc *ClientConductor) ensureActiveLocked() error {
+	if cc.resourcesClosed {
+		return errors.New("client conductor is closed")
+	}
+	return cc.getDriverStatus()
 }
