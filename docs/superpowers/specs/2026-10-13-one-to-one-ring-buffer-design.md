@@ -59,22 +59,25 @@
 
 采用 Agrona/Aeron C 的可变长度 byte ring，不采用 C 的 `aeron_spsc_concurrent_array_queue`。后者传递固定指针槽，没有 message type、claim、controlled read、heartbeat 或 correlation counter；直接移植到 Go 还会引入 GC 指针生命周期问题。
 
-matching 配置中的容量单位仍是业务 slot。通用 `OneToOne` 的容量单位只能是字节。使用层按下式得到候选 data capacity：
+matching 配置中的 slot count 只是“必须同时容纳多少条最大业务责任”的预算，不是 ring 的物理槽数量。通用 `OneToOne` 的容量单位只能是字节。设 `R` 为一条最大记录对齐后的字节数，使用层按下式得到可证明的安全 data capacity：
 
 ```text
-recordBytes = align8(recordHeaderBytes + maxPayloadBytes)
-requiredBytes = slotCount * recordBytes + recordHeaderBytes
+R = align8(recordHeaderBytes + maxPayloadBytes)
+requiredBytes = checkedMultiply(slotCount + 1, R)
 dataCapacity = nextPowerOfTwo(requiredBytes)
 ```
+
+多出的一个 `R` 同时覆盖最坏 wrap padding（最大 `R-8`）和 guard header（8 字节）。例如 `slotCount=5, R=24` 时，旧公式 `5*24+8=128` 在空环 head/tail 位于 offset 16 时只能保证四条记录；新公式需要 `6*24=144`，向上取整为 256。实现必须使用 checked arithmetic，任何乘法、加法或 next-power-of-two 溢出都使启动失败。
 
 随后必须验证：
 
 - `slotCount` 满足 matching manifest 的批准上下限；
 - `dataCapacity` 满足通用 ring 的最小值与 `int32` 上限；
 - `maxPayloadBytes <= MaxMsgLength()`；
-- 在最坏 wrap/padding 分布下容量测试仍可容纳批准的责任数量。
+- 对每个 8 字节对齐的初始 head/tail offset，容量测试都能连续写入 `slotCount` 条最大记录而不消费；
+- 如果使用层允许多种 record 上限，所有类型都先按同一个 `maxPayloadBytes` 上界计算，不采用依赖消息排列的紧凑估算。
 
-公式给出初始下界，使用层的容量测试是最终证明。通用库不接受 slot count，也不知道 matching 的消息类型。
+公式给出配置下界，穷举 offset 的容量测试验证实现没有偏离证明；测试失败时启动配置必须增大到下一 power-of-two，不能降低业务 slot budget。通用库不接受 slot count，也不知道 matching 的消息类型。
 
 ## 5. 内存布局
 
@@ -188,7 +191,7 @@ handler 收到的是 ring 内部 buffer 的借用视图，只在回调期间有�
 
 若移除 `//go:norace` 暴露现存非 SPSC 竞态，必须区分真实共享内存协议与 Go 内存模型中的数据竞争：本次只修复 SPSC 所需基础，其他问题单独记录并处理。不能重新添加 `//go:norace` 来让测试变绿。
 
-SPSC constructor 首先拒绝 nil `*atomic.Buffer`、nil backing pointer 和与声明 capacity 不一致的不可用 buffer，再在保存任何索引前完成全部容量和对齐检查；它不扫描或修改 data 区。创建新 ring 时，由调用方保证在 producer/consumer attach 前清零 backing buffer；两个参与方都 attach 完成后才能开始传输。`Write` 在调用现有复制 primitive 前验证全部外部索引和长度。source 与 ring backing memory 重叠时返回错误，避免依赖 `unsafe` copy 的偶然重叠行为。
+SPSC constructor 首先拒绝 nil `*atomic.Buffer` 和 nil backing pointer，再根据 `atomic.Buffer` 提供的声明长度检查布局、容量和对齐；`atomic.Buffer` 无法反推出原始 allocation 或 mmap 的真实长度，该长度和映射生命周期由创建者负责。constructor 不扫描或修改 data 区。创建新 ring 时，由调用方保证在 producer/consumer attach 前清零 backing buffer；两个参与方都 attach 完成后才能开始传输。`Write` 在调用现有复制 primitive 前验证全部外部索引和长度。source 与 ring backing memory 重叠时返回错误，避免依赖 `unsafe` copy 的偶然重叠行为。
 
 ## 8. 发布和消费协议
 
@@ -286,12 +289,14 @@ Controlled action 语义：
 
 ### 12.3 Java 互操作
 
-固定使用 Aeron 1.52.3 对应的 Agrona 2.5.0 artifact。通过共享 mmap 文件分别验证：
+固定使用 Aeron 1.52.3 对应的 Agrona 2.5.0 artifact。除静态布局 fixture 外，还必须通过同一个共享 mmap 文件让两个进程实时并发运行，分别验证：
 
-- Java write，Go read；
-- Go write，Java read；
+- Java producer 与 Go consumer 同时运行；
+- Go producer 与 Java consumer 同时运行；
 - 普通消息、exact-end、padding/wrap、claim/commit、claim/abort；
 - descriptor offset、head/tail、correlation 和 heartbeat。
+
+实时测试使用显式启动屏障，传递固定序列、checksum 和变长 payload 至少数百万次，反复覆盖 full→consumer 推进→恢复。断言不丢失、不重复、不乱序，且 consumer 永远看不到部分 payload。时间只作为整个测试的失败超时，不参与发送、消费或正确性判定。先写文件后退出、再由另一语言读取，只能作为布局 fixture，不能替代该并发 Gate。
 
 C 实现通过源码映射矩阵和固定布局 fixture 做第二参考；首版不要求再维护一套完整 C 运行时 harness。Java/C 语义有差异时必须在测试名和设计中明确采用 Java 基线。
 
