@@ -15,6 +15,7 @@ package cluster
 import (
 	"errors"
 	"fmt"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -391,7 +392,18 @@ func (agent *ClusteredServiceAgent) ForEachClientSession(visit func(ClientSessio
 	if visit == nil {
 		return
 	}
-	for _, session := range agent.sessions {
+	agent.forEachClientSession(visit)
+}
+
+func (agent *ClusteredServiceAgent) forEachClientSession(visit func(ClientSession) bool) {
+	sessionIds := make([]int64, 0, len(agent.sessions))
+	for sessionId := range agent.sessions {
+		sessionIds = append(sessionIds, sessionId)
+	}
+	sort.Slice(sessionIds, func(i, j int) bool { return sessionIds[i] < sessionIds[j] })
+
+	for _, sessionId := range sessionIds {
+		session := agent.sessions[sessionId]
 		if !visit(session) {
 			return
 		}
@@ -842,10 +854,13 @@ func (agent *ClusteredServiceAgent) writeSnapshot(pub *aeron.Publication, logPos
 	if err := snapshotTaker.markBegin(logPos, leadershipTermId, agent.timeUnit, agent.opts.AppVersion); err != nil {
 		return err
 	}
-	for _, session := range agent.sessions {
-		if err := snapshotTaker.snapshotSession(session); err != nil {
-			return err
-		}
+	var snapshotErr error
+	agent.forEachClientSession(func(session ClientSession) bool {
+		snapshotErr = snapshotTaker.snapshotSession(session)
+		return snapshotErr == nil
+	})
+	if snapshotErr != nil {
+		return snapshotErr
 	}
 	if err := snapshotTaker.markEnd(logPos, leadershipTermId, agent.timeUnit, agent.opts.AppVersion); err != nil {
 		return err

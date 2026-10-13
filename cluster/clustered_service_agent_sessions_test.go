@@ -2,6 +2,7 @@ package cluster
 
 import (
 	"fmt"
+	"reflect"
 	"testing"
 
 	"github.com/lirm/aeron-go/aeron"
@@ -186,6 +187,29 @@ func TestForEachClientSessionStopsWhenVisitorReturnsFalse(t *testing.T) {
 
 	if visits != 1 {
 		t.Fatalf("visitor calls = %d, want 1", visits)
+	}
+}
+
+func TestForEachClientSessionVisitsSessionsInAscendingIDOrder(t *testing.T) {
+	for _, insertionOrder := range [][]int64{
+		{41, 7, 23},
+		{23, 41, 7},
+	} {
+		agent := &ClusteredServiceAgent{sessions: make(map[int64]ClientSession)}
+		for _, id := range insertionOrder {
+			agent.addSessionFromSnapshot(&containerClientSession{id: id})
+		}
+
+		var visited []int64
+		agent.ForEachClientSession(func(session ClientSession) bool {
+			visited = append(visited, session.Id())
+			return true
+		})
+
+		want := []int64{7, 23, 41}
+		if !reflect.DeepEqual(visited, want) {
+			t.Fatalf("insertion order %v: visited session IDs = %v, want %v", insertionOrder, visited, want)
+		}
 	}
 }
 
