@@ -5,7 +5,9 @@ commits, the five reference source files, the official Maven Central Agrona JAR,
 its `Implementation-Version`, and its three ring-buffer classes. Agrona is the
 primary behavior and layout reference; the Aeron C files are a second reference.
 This qualification is a prerequisite for later Java interoperability tests; it
-does not itself prove concurrent Java/Go interoperability.
+does not itself prove concurrent Java/Go interoperability. Pass
+`--run-interop` to add that live, bidirectional gate after the pinned inputs
+have passed every identity check.
 
 ## Obtain and qualify the inputs
 
@@ -78,3 +80,33 @@ Version upgrades require a separate semantic and layout review before changing
 this manifest. Later interoperability tests must qualify these exact inputs
 before using a shared mmap file for concurrent Java producer/Go consumer and Go
 producer/Java consumer runs.
+
+## Run the live Java/Go interoperability gate
+
+With the same three pinned environment variables and Java 21 on `PATH`, run:
+
+```bash
+./scripts/verify-spsc-upstream.sh --run-interop
+```
+
+The verifier checks the source checkouts, JAR and class identities before it
+invokes any interoperability test. It then compiles
+`OneToOneRingBufferInterop.java` with only the verified Agrona JAR on the
+classpath and runs both live directions through one shared mmap file per test.
+The ring occupies its exact Agrona length; an aligned, separate 4 KiB control
+page carries only test identity, attach, initial-full release, completion and
+coverage flags. Ring messages never pass through the control page.
+
+Each direction transfers 3,100,000 deterministic variable-length operations,
+including more than 3,000,000 delivered payloads after deterministic aborts,
+and proves ordinary writes, exact-end, padding/wrap, claim/commit, claim/abort,
+and full-to-recovery behavior. Consumers verify sequence, checksum and every
+payload byte, then both sides verify final head/tail, correlation counter and
+heartbeat. The attach barrier requires both languages to validate the mapping
+identity before either producer writes a record.
+
+The test file has the `aeron` build tag. An ordinary `go test ./...` therefore
+does not require Java or the Agrona JAR. A direct tagged test may skip when its
+optional inputs are absent, following the repository's integration-test
+convention; a skipped test is never a qualification result because the script
+first validates every required path and tool and fails closed.

@@ -4,7 +4,15 @@ set -euo pipefail
 
 fail() { printf 'FAIL: %s\n' "$*" >&2; exit 1; }
 script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+repo_root=$(cd -- "$script_dir/.." && pwd)
 manifest="$script_dir/../aeron/ringbuffer/testdata/upstream-manifest.txt"
+
+run_interop=0
+if [[ $# == 1 && "$1" == "--run-interop" ]]; then
+    run_interop=1
+elif [[ $# != 0 ]]; then
+    fail "usage: $0 [--run-interop]"
+fi
 
 missing=0
 for name in AGRONA_SRC AERON_SRC AGRONA_JAR; do
@@ -86,3 +94,16 @@ for class in OneToOneRingBuffer RingBufferDescriptor RecordDescriptor; do
     expect "$key" "$actual" "$expected"
 done
 printf 'PASS: SPSC upstream inputs qualified\n'
+
+if [[ "$run_interop" == 1 ]]; then
+    for tool in javac go; do
+        command -v "$tool" >/dev/null || fail "required interoperability tool missing: $tool"
+    done
+    (
+        cd "$repo_root"
+        go test -tags=aeron ./aeron/ringbuffer \
+            -run '^TestOneToOne(JavaDescriptor|JavaProducerGoConsumer|GoProducerJavaConsumer)$' \
+            -count=1 -timeout=10m
+    ) || fail "live Java/Go SPSC interoperability gate failed"
+    printf 'PASS: live Java/Go SPSC interoperability gate\n'
+fi
