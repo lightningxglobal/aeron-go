@@ -60,6 +60,11 @@ type snapshotTestOps struct {
 	closePublication  func(*aeron.Publication) error
 }
 
+type clientSessionTestOps struct {
+	addPublication   func(*aeron.Aeron, string, int32) (*aeron.Publication, error)
+	closePublication func(*aeron.Publication) error
+}
+
 type ClusteredServiceAgent struct {
 	aeronClient              *aeron.Aeron
 	aeronCtx                 *aeron.Context
@@ -91,6 +96,7 @@ type ClusteredServiceAgent struct {
 	sessionMsgHdrBuffer      *atomic.Buffer
 	snapshotTestOps          *snapshotTestOps
 	activeLogTestOps         *activeLogTestOps
+	clientSessionTestOps     *clientSessionTestOps
 }
 
 func NewClusteredServiceAgent(
@@ -182,6 +188,7 @@ func NewClusteredServiceAgent(
 }
 
 func (agent *ClusteredServiceAgent) StartAndRun() error {
+	defer agent.onClose()
 	if err := agent.OnStart(); err != nil {
 		return err
 	}
@@ -193,6 +200,10 @@ func (agent *ClusteredServiceAgent) StartAndRun() error {
 		agent.opts.IdleStrategy.Idle(workCount)
 	}
 	return nil
+}
+
+func (agent *ClusteredServiceAgent) onClose() {
+	agent.disconnectClientSessions()
 }
 
 func (agent *ClusteredServiceAgent) doDuty() (int, error) {
@@ -430,6 +441,7 @@ func (agent *ClusteredServiceAgent) terminate() {
 	agent.withdrawActiveLog(true)
 	agent.isServiceActive = false
 	agent.service.OnTerminate(agent)
+	agent.disconnectClientSessions()
 	agent.proxy.serviceAckRequest(
 		agent.logPosition,
 		agent.clusterTime,
@@ -556,7 +568,9 @@ func (agent *ClusteredServiceAgent) joinActiveLog(event *activeLogEvent) (err er
 	agent.memberId = event.memberId
 	agent.markFile.flyweight.MemberId.Set(agent.memberId)
 
-	agent.onActiveLogJoined(event.role)
+	if err = agent.onActiveLogJoined(event.role); err != nil {
+		return err
+	}
 	agent.completeActiveLogJoin(event.logSessionId)
 	joined = true
 	return nil
@@ -587,13 +601,20 @@ func imageJoinPosition(img aeron.Image) (int64, bool) {
 	return joined.JoinPosition(), true
 }
 
-func (agent *ClusteredServiceAgent) onActiveLogJoined(role Role) {
+func (agent *ClusteredServiceAgent) onActiveLogJoined(role Role) error {
 	if role == Leader {
 		for _, session := range agent.sessions {
-			session.(*containerClientSession).isClosing = false
+			container := session.(*containerClientSession)
+			if err := container.connect(agent.aeronClient); err != nil {
+				return err
+			}
+			container.isClosing = false
 		}
+	} else {
+		agent.disconnectClientSessions()
 	}
 	agent.setRole(role)
+	return nil
 }
 
 func (agent *ClusteredServiceAgent) closeLog() {
@@ -610,6 +631,9 @@ func (agent *ClusteredServiceAgent) closeLog() {
 
 func (agent *ClusteredServiceAgent) setRole(newRole Role) {
 	if newRole != agent.role {
+		if agent.role == Leader && newRole != Leader {
+			agent.disconnectClientSessions()
+		}
 		agent.role = newRole
 		agent.service.OnRoleChange(newRole)
 	}
@@ -652,8 +676,11 @@ func (agent *ClusteredServiceAgent) onSessionOpen(
 		if err != nil {
 			return err
 		}
-		// TODO: looks like we only want to connect if this is the leader
-		// currently always connecting
+		if agent.role == Leader {
+			if err := session.connect(agent.aeronClient); err != nil {
+				return err
+			}
+		}
 
 		agent.sessions[session.id] = session
 		agent.service.OnSessionOpen(session, timestamp)
@@ -673,6 +700,7 @@ func (agent *ClusteredServiceAgent) onSessionClose(
 
 	if session, ok := agent.sessions[clusterSessionId]; ok {
 		delete(agent.sessions, clusterSessionId)
+		session.(*containerClientSession).disconnect()
 		agent.service.OnSessionClose(session, timestamp, closeReason)
 	} else {
 		logger.Errorf("onSessionClose: unknown session - id=%d leaderTermId=%d logPos=%d reason=%v",
@@ -868,11 +896,43 @@ func (agent *ClusteredServiceAgent) offerToSession(
 	if agent.role != Leader {
 		return ClientSessionMockedOffer
 	}
+	if publication == nil {
+		return aeron.NotConnected
+	}
 
 	hdrBuf := agent.sessionMsgHdrBuffer
 	hdrBuf.PutInt64(SBEHeaderLength+8, clusterSessionId)
 	hdrBuf.PutInt64(SBEHeaderLength+16, agent.clusterTime)
 	return publication.Offer2(hdrBuf, 0, hdrBuf.Capacity(), buffer, offset, length, reservedValueSupplier)
+}
+
+func (agent *ClusteredServiceAgent) addClientSessionPublication(
+	aeronClient *aeron.Aeron,
+	channel string,
+	streamID int32,
+) (*aeron.Publication, error) {
+	if agent.clientSessionTestOps != nil && agent.clientSessionTestOps.addPublication != nil {
+		return agent.clientSessionTestOps.addPublication(aeronClient, channel, streamID)
+	}
+	return aeronClient.AddPublication(channel, streamID)
+}
+
+func (agent *ClusteredServiceAgent) closeClientSessionPublication(publication *aeron.Publication) {
+	var err error
+	if agent.clientSessionTestOps != nil && agent.clientSessionTestOps.closePublication != nil {
+		err = agent.clientSessionTestOps.closePublication(publication)
+	} else {
+		err = publication.Close()
+	}
+	if err != nil {
+		logger.Errorf("error closing client session response publication: %v", err)
+	}
+}
+
+func (agent *ClusteredServiceAgent) disconnectClientSessions() {
+	for _, session := range agent.sessions {
+		session.(*containerClientSession).disconnect()
+	}
 }
 
 func (agent *ClusteredServiceAgent) getClientSession(id int64) (ClientSession, bool) {

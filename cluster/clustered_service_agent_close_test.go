@@ -33,7 +33,16 @@ func newCloseSessionAgent(t *testing.T, results ...int64) (*ClusteredServiceAgen
 		return results[index]
 	}
 	proxy.idleStrategy = closeMustNotIdle{}
-	agent := &ClusteredServiceAgent{proxy: proxy, sessions: make(map[int64]ClientSession)}
+	agent := &ClusteredServiceAgent{
+		proxy:    proxy,
+		sessions: make(map[int64]ClientSession),
+		clientSessionTestOps: &clientSessionTestOps{
+			addPublication: func(*aeron.Aeron, string, int32) (*aeron.Publication, error) {
+				return &aeron.Publication{}, nil
+			},
+			closePublication: func(*aeron.Publication) error { return nil },
+		},
+	}
 	session := &containerClientSession{id: 42, agent: agent}
 	agent.sessions[42] = session
 	return agent, session, &attempts

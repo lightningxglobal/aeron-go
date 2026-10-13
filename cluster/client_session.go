@@ -52,17 +52,12 @@ func newContainerClientSession(
 	encodedPrincipal []byte,
 	agent *ClusteredServiceAgent,
 ) (*containerClientSession, error) {
-	pub, err := agent.aeronClient.AddPublication(responseChannel, responseStreamId)
-	if err != nil {
-		return nil, err
-	}
 	return &containerClientSession{
 		id:               id,
 		responseStreamId: responseStreamId,
 		responseChannel:  responseChannel,
 		encodedPrincipal: encodedPrincipal,
 		agent:            agent,
-		response:         pub,
 	}, nil
 }
 
@@ -84,6 +79,26 @@ func (s *containerClientSession) EncodedPrincipal() []byte {
 
 func (s *containerClientSession) IsClosing() bool {
 	return s.isClosing
+}
+
+func (s *containerClientSession) connect(aeronClient *aeron.Aeron) error {
+	if s.response != nil {
+		return nil
+	}
+	publication, err := s.agent.addClientSessionPublication(aeronClient, s.responseChannel, s.responseStreamId)
+	if err != nil {
+		return err
+	}
+	s.response = publication
+	return nil
+}
+
+func (s *containerClientSession) disconnect() {
+	if s.response == nil {
+		return
+	}
+	s.agent.closeClientSessionPublication(s.response)
+	s.response = nil
 }
 
 func (s *containerClientSession) Close() {
