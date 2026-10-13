@@ -42,7 +42,8 @@ type Context struct {
 	publicationConnectionTo time.Duration
 	interServiceTo          time.Duration
 
-	idleStrategy idlestrategy.Idler
+	idleStrategy         idlestrategy.Idler
+	awaitingIdleStrategy idlestrategy.Idler
 
 	conductorThreadStartHook func() error
 }
@@ -74,6 +75,7 @@ func NewContext() *Context {
 	ctx.interServiceTo = time.Second * 10
 
 	ctx.idleStrategy = idlestrategy.Sleeping{SleepFor: time.Millisecond * 4}
+	ctx.awaitingIdleStrategy = idlestrategy.Sleeping{SleepFor: time.Millisecond}
 
 	return ctx
 }
@@ -146,6 +148,14 @@ func (ctx *Context) CncFileName() string {
 // with the Aeron Media Driver.
 func (ctx *Context) IdleStrategy(idleStrategy idlestrategy.Idler) *Context {
 	ctx.idleStrategy = idleStrategy
+	return ctx
+}
+
+// AwaitingIdleStrategy provides a distinct IdleStrategy for application
+// threads awaiting a response from the Media Driver. It must not share mutable
+// state with the ClientConductor's IdleStrategy.
+func (ctx *Context) AwaitingIdleStrategy(idleStrategy idlestrategy.Idler) *Context {
+	ctx.awaitingIdleStrategy = idleStrategy
 	return ctx
 }
 

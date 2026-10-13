@@ -18,6 +18,7 @@ package aeron
 import (
 	"errors"
 	"github.com/lirm/aeron-go/aeron/atomic"
+	"sync"
 	"time"
 
 	"github.com/lirm/aeron-go/aeron/broadcast"
@@ -61,6 +62,7 @@ type UnavailableCounterHandler interface {
 type Aeron struct {
 	context            *Context
 	conductor          ClientConductor
+	awaitingLock       sync.Mutex
 	toDriverRingBuffer rb.ManyToOne
 	driverProxy        driver.Proxy
 
@@ -155,17 +157,20 @@ func (aeron *Aeron) AddSubscription(channel string, streamID int32) (*Subscripti
 // specified Handlers for available/unavailable Images instead of the default handlers.
 func (aeron *Aeron) AddSubscriptionWithHandlers(channel string, streamID int32,
 	onAvailableImage AvailableImageHandler, onUnavailableImage UnavailableImageHandler) (*Subscription, error) {
+	aeron.awaitingLock.Lock()
+	defer aeron.awaitingLock.Unlock()
 	registrationID, err :=
 		aeron.conductor.AddSubscriptionWithHandlers(channel, streamID, onAvailableImage, onUnavailableImage)
 	if err != nil {
 		return nil, err
 	}
+	aeron.context.awaitingIdleStrategy.Idle(1)
 	for {
 		subscription, err := aeron.conductor.FindSubscription(registrationID)
 		if subscription != nil || err != nil {
 			return subscription, err
 		}
-		aeron.context.idleStrategy.Idle(0)
+		aeron.context.awaitingIdleStrategy.Idle(0)
 	}
 }
 
@@ -173,24 +178,29 @@ func (aeron *Aeron) AddSubscriptionWithHandlers(channel string, streamID int32,
 // Returns a channel, which can be used for either blocking or non-blocking want for media driver confirmation
 func (aeron *Aeron) AddSubscriptionDeprecated(channel string, streamID int32) chan *Subscription {
 	ch := make(chan *Subscription, 1)
+	aeron.awaitingLock.Lock()
 	registrationID, err := aeron.conductor.AddSubscription(channel, streamID)
 	if err != nil {
-		// Preserve the legacy functionality.  The original AddSubscription would result in the ClientConductor calling
-		// onError on this, as well as subsequently from the FindSubscription call below.
+		aeron.awaitingLock.Unlock()
+		ch <- nil
+		close(ch)
 		aeron.conductor.onError(err)
+		return ch
 	}
 	go func() {
+		aeron.context.awaitingIdleStrategy.Idle(1)
 		for {
 			subscription, err := aeron.conductor.FindSubscription(registrationID)
 			if subscription != nil || err != nil {
+				aeron.awaitingLock.Unlock()
+				ch <- subscription
+				close(ch)
 				if err != nil {
 					aeron.conductor.onError(err)
 				}
-				ch <- subscription
-				close(ch)
 				return
 			}
-			aeron.context.idleStrategy.Idle(0)
+			aeron.context.awaitingIdleStrategy.Idle(0)
 		}
 	}()
 	return ch
@@ -223,24 +233,29 @@ func (aeron *Aeron) GetSubscription(registrationID int64) (*Subscription, error)
 func (aeron *Aeron) AddPublicationDeprecated(channel string, streamID int32) chan *Publication {
 	ch := make(chan *Publication, 1)
 
+	aeron.awaitingLock.Lock()
 	registrationID, err := aeron.conductor.AddPublication(channel, streamID)
 	if err != nil {
-		// Preserve the legacy functionality.  The original AddPublication would result in the ClientConductor calling
-		// onError on this, as well as subsequently from the FindPublication call below.
+		aeron.awaitingLock.Unlock()
+		ch <- nil
+		close(ch)
 		aeron.conductor.onError(err)
+		return ch
 	}
 	go func() {
+		aeron.context.awaitingIdleStrategy.Idle(1)
 		for {
 			publication, err := aeron.conductor.FindPublication(registrationID)
 			if publication != nil || err != nil {
+				aeron.awaitingLock.Unlock()
+				ch <- publication
+				close(ch)
 				if err != nil {
 					aeron.conductor.onError(err)
 				}
-				ch <- publication
-				close(ch)
 				return
 			}
-			aeron.context.idleStrategy.Idle(0)
+			aeron.context.awaitingIdleStrategy.Idle(0)
 		}
 	}()
 
@@ -250,16 +265,19 @@ func (aeron *Aeron) AddPublicationDeprecated(channel string, streamID int32) cha
 // AddPublication will add a new publication to the driver. If such publication already exists within ClientConductor
 // the same instance will be returned.
 func (aeron *Aeron) AddPublication(channel string, streamID int32) (*Publication, error) {
+	aeron.awaitingLock.Lock()
+	defer aeron.awaitingLock.Unlock()
 	registrationID, err := aeron.conductor.AddPublication(channel, streamID)
 	if err != nil {
 		return nil, err
 	}
+	aeron.context.awaitingIdleStrategy.Idle(1)
 	for {
 		publication, err := aeron.conductor.FindPublication(registrationID)
 		if publication != nil || err != nil {
 			return publication, err
 		}
-		aeron.context.idleStrategy.Idle(0)
+		aeron.context.awaitingIdleStrategy.Idle(0)
 	}
 }
 
@@ -278,16 +296,19 @@ func (aeron *Aeron) GetPublication(registrationID int64) (*Publication, error) {
 // AddExclusivePublication will add a new exclusive publication to the driver. If such publication already
 // exists within ClientConductor the same instance will be returned.
 func (aeron *Aeron) AddExclusivePublication(channel string, streamID int32) (*Publication, error) {
+	aeron.awaitingLock.Lock()
+	defer aeron.awaitingLock.Unlock()
 	registrationID, err := aeron.conductor.AddExclusivePublication(channel, streamID)
 	if err != nil {
 		return nil, err
 	}
+	aeron.context.awaitingIdleStrategy.Idle(1)
 	for {
 		publication, err := aeron.conductor.FindPublication(registrationID)
 		if publication != nil || err != nil {
 			return publication, err
 		}
-		aeron.context.idleStrategy.Idle(0)
+		aeron.context.awaitingIdleStrategy.Idle(0)
 	}
 }
 
@@ -297,24 +318,29 @@ func (aeron *Aeron) AddExclusivePublication(channel string, streamID int32) (*Pu
 func (aeron *Aeron) AddExclusivePublicationDeprecated(channel string, streamID int32) chan *Publication {
 	ch := make(chan *Publication, 1)
 
+	aeron.awaitingLock.Lock()
 	registrationID, err := aeron.conductor.AddExclusivePublication(channel, streamID)
 	if err != nil {
-		// Preserve the legacy functionality.  The original AddExclusivePublication would result in the ClientConductor
-		// calling onError on this, as well as subsequently from the FindPublication call below.
+		aeron.awaitingLock.Unlock()
+		ch <- nil
+		close(ch)
 		aeron.conductor.onError(err)
+		return ch
 	}
 	go func() {
+		aeron.context.awaitingIdleStrategy.Idle(1)
 		for {
 			publication, err := aeron.conductor.FindPublication(registrationID)
 			if publication != nil || err != nil {
+				aeron.awaitingLock.Unlock()
+				ch <- publication
+				close(ch)
 				if err != nil {
 					aeron.conductor.onError(err)
 				}
-				ch <- publication
-				close(ch)
 				return
 			}
-			aeron.context.idleStrategy.Idle(0)
+			aeron.context.awaitingIdleStrategy.Idle(0)
 		}
 	}()
 
