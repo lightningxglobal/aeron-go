@@ -313,6 +313,25 @@ public final class AuthenticatedClusterDriver
                     System.out.println("LEADER_STOPPED " + findLeader(nodes).service.cluster.memberId());
                     System.out.flush();
                 }
+                else if ("STOP_CLUSTER".equals(command))
+                {
+                    awaitSameOpenSession(nodes, 20_000);
+                    final Node leader = findLeader(nodes);
+                    if (null == leader)
+                    {
+                        throw new IllegalStateException("leader not found");
+                    }
+                    for (final Node node : nodes)
+                    {
+                        if (node != leader)
+                        {
+                            node.closeConsensusAndService();
+                        }
+                    }
+                    leader.closeConsensusAndService();
+                    System.out.println("CLUSTER_STOPPED");
+                    System.out.flush();
+                }
                 else if (command.startsWith("ASSERT_OPEN_COUNT "))
                 {
                     final long expectedCount = Long.parseLong(command.substring("ASSERT_OPEN_COUNT ".length()));

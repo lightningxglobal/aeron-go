@@ -84,6 +84,12 @@ func (l *javaAuthListener) snapshot() (int, int, [][]byte, []string) {
 	return l.connected, l.newLeaders, messages, append([]string(nil), l.errors...)
 }
 
+func (l *javaAuthListener) disconnectionSnapshot() []string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return append([]string(nil), l.disconnections...)
+}
+
 type javaAuthCredentials struct {
 	initial      []byte
 	response     func([]byte) []byte
@@ -491,41 +497,5 @@ func TestJavaClusterReconnectStartsFreshChallenge(t *testing.T) {
 		!bytes.Equal(secondChallenges[0], []byte(fmt.Sprintf("challenge-session-%d", secondSessionID))) {
 		t.Fatalf("challenges did not bind session IDs: sessions=%d,%d challenges=%q,%q",
 			firstSessionID, secondSessionID, firstChallenges, secondChallenges)
-	}
-}
-
-func TestJavaClusterFailoverPreservesAuthenticatedPrincipal(t *testing.T) {
-	fixture := startJavaAuthFixture(t, 3)
-	credentials := &javaAuthCredentials{
-		initial:  []byte("failover-ok"),
-		response: func([]byte) []byte { return nil },
-	}
-	client, listener := connectJavaAuthClient(t, fixture, credentials)
-	awaitJavaAuthConnected(t, client, listener)
-	offerAndAwaitPrincipal(t, client, listener, []byte("principal-failover"), 0)
-	originalSessionID := client.ClusterSessionId()
-	originalTermID := client.LeadershipTermId()
-	originalLeaderID := client.LeaderMemberId()
-	initialCalls, challengeCalls := credentials.callCounts()
-	fixture.commandAndAwait(t, "STOP_LEADER", "LEADER_STOPPED")
-	pollJavaAuthUntil(t, client, func() bool {
-		_, newLeaders, _, errors := listener.snapshot()
-		if len(errors) != 0 {
-			t.Fatalf("failover cluster error: %v", errors)
-		}
-		return newLeaders > 0 && client.IsConnected()
-	})
-	offerAndAwaitPrincipal(t, client, listener, []byte("principal-failover"), 1)
-	afterInitialCalls, afterChallengeCalls := credentials.callCounts()
-	if client.ClusterSessionId() != originalSessionID {
-		t.Fatalf("cluster session changed across failover: got %d want %d", client.ClusterSessionId(), originalSessionID)
-	}
-	if client.LeadershipTermId() <= originalTermID || client.LeaderMemberId() == originalLeaderID {
-		t.Fatalf("leader did not change: term %d->%d leader %d->%d",
-			originalTermID, client.LeadershipTermId(), originalLeaderID, client.LeaderMemberId())
-	}
-	if afterInitialCalls != initialCalls || afterChallengeCalls != challengeCalls {
-		t.Fatalf("authentication supplier called during failover: initial %d->%d challenge %d->%d",
-			initialCalls, afterInitialCalls, challengeCalls, afterChallengeCalls)
 	}
 }

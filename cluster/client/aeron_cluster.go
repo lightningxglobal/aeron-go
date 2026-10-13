@@ -42,6 +42,8 @@ type AeronCluster struct {
 	opts                    *Options
 	aeronClient             *aeron.Aeron
 	egressSub               *aeron.Subscription
+	egressImage             aeron.Image
+	egressImageExpected     bool
 	ingressChannel          *aeron.ChannelUri
 	ingressPub              *aeron.Publication
 	clusterSessionId        int64
@@ -254,11 +256,8 @@ func (ac *AeronCluster) Poll() int {
 		work := ac.pollEgress(10)
 		if (ac.state == clientAwaitNewLeader || ac.state == clientAwaitNewLeaderConnection) &&
 			time.Now().UnixMilli() > ac.awaitTimeoutTime {
-			// Java closes the client at this point; aeron-go's previous behavior was to reconnect with a new session, which we keep as the fallback.
-			logger.Warningf("timed out waiting for new leader (state=%v), reconnecting with a new session", ac.state)
-			ac.closeLeaderPublication()
-			ac.egressListener.OnDisconnect(ac, "timed out waiting for new leader")
-			ac.state = clientCreatePublications
+			ac.failLeaderTransition(errors.New("timed out waiting for new leader"))
+			work++
 		}
 		return work
 	}
@@ -271,6 +270,20 @@ func (ac *AeronCluster) onDisconnected() {
 	ac.closeLeaderPublication()
 	ac.state = clientAwaitNewLeader
 	ac.awaitTimeoutTime = time.Now().UnixMilli() + ac.opts.NewLeaderTimeout.Milliseconds()
+}
+
+func (ac *AeronCluster) failLeaderTransition(err error) {
+	if ac.IsClosed() {
+		return
+	}
+	state := ac.state
+	ac.closeLeaderPublication()
+	ac.state = clientClosed
+	ac.awaitTimeoutTime = 0
+	ac.nextRetryConnectTime = 0
+	logger.Sugar().Warnw("leader transition failed", "state", state, "reason", err.Error())
+	ac.egressListener.OnDisconnect(ac, err.Error())
+	ac.egressListener.OnError(ac, err.Error())
 }
 
 // closeLeaderPublication closes the ingress publication to the current leader, and clears the member's reference to it as well,
@@ -376,6 +389,8 @@ func (ac *AeronCluster) CloseLocal() {
 	ac.memberByIdMap = nil
 	egressSub, aeronClient := ac.egressSub, ac.aeronClient
 	ac.egressSub, ac.aeronClient = nil, nil
+	ac.egressImage = nil
+	ac.egressImageExpected = false
 	ac.nextCorrelationID, ac.resolveResponseChannel = nil, nil
 	ac.resetAuthentication()
 	ac.supplyingCredentials = false
@@ -607,7 +622,38 @@ func (ac *AeronCluster) encodeConnectRequest(correlationID int64, responseChanne
 }
 
 func (ac *AeronCluster) pollEgress(fragmentLimit int) int {
-	return ac.egressSub.Poll(ac.fragmentAssembler.OnFragment, fragmentLimit)
+	work := 0
+	if ac.egressSub != nil {
+		work = ac.egressSub.Poll(ac.fragmentAssembler.OnFragment, fragmentLimit)
+		if ac.isEgressImageClosed() &&
+			(ac.state == clientConnected || ac.state == clientAwaitNewLeaderConnection) {
+			ac.onDisconnected()
+			work++
+		}
+	}
+	return work
+}
+
+func (ac *AeronCluster) isEgressImageClosed() bool {
+	if ac.egressImage == nil {
+		return ac.egressImageExpected
+	}
+	if ac.egressImage.IsClosed() {
+		return true
+	}
+	image := ac.egressSub.ImageBySessionID(ac.egressImage.SessionID())
+	return image == nil || image.CorrelationID() != ac.egressImage.CorrelationID()
+}
+
+func (ac *AeronCluster) updateEgressImage(header *logbuffer.Header) {
+	if header == nil {
+		return
+	}
+	ac.egressImageExpected = true
+	ac.egressImage = nil
+	if ac.egressSub != nil {
+		ac.egressImage = ac.egressSub.ImageBySessionID(header.SessionId())
+	}
 }
 
 func (ac *AeronCluster) onFragment(buffer *atomic.Buffer, offset, length int32, header *logbuffer.Header) {
@@ -634,9 +680,15 @@ func (ac *AeronCluster) onFragment(buffer *atomic.Buffer, offset, length int32, 
 	case cluster.SessionMessageHeaderTemplateId:
 		ac.onSessionMessage(buffer, offset, length, header)
 	case cluster.SessionEventTemplateId:
+		wasAwaitingConnect := ac.state == clientAwaitConnectReply
 		ac.onSessionEvent(buffer, offset, length, version, blockLength)
+		if wasAwaitingConnect && ac.state == clientConnected {
+			ac.updateEgressImage(header)
+		}
 	case cluster.NewLeaderEventTemlateId:
-		ac.onNewLeaderEvent(buffer, offset, length, version, blockLength)
+		if ac.onNewLeaderEvent(buffer, offset, length, version, blockLength) {
+			ac.updateEgressImage(header)
+		}
 	case cluster.ChallengeTemplateId:
 		ac.onChallenge(buffer, offset, length, version, blockLength)
 	}
@@ -835,7 +887,7 @@ func (ac *AeronCluster) offerChallengeResponse() int {
 	return 1
 }
 
-func (ac *AeronCluster) onNewLeaderEvent(buffer *atomic.Buffer, offset, length int32, version, blockLength uint16) {
+func (ac *AeronCluster) onNewLeaderEvent(buffer *atomic.Buffer, offset, length int32, version, blockLength uint16) bool {
 	e := codecs.NewLeaderEvent{}
 	buf := bytes.Buffer{}
 	buffer.WriteBytes(&buf, offset, length)
@@ -871,10 +923,12 @@ func (ac *AeronCluster) onNewLeaderEvent(buffer *atomic.Buffer, offset, length i
 		ac.awaitTimeoutTime = time.Now().UnixMilli() + newLeaderConnectionTimeout.Milliseconds()
 		ac.fragmentAssembler.Clear()
 		ac.egressListener.OnNewLeader(ac, e.LeadershipTermId, e.LeaderMemberId)
+		return true
 	} else {
 		logger.Debugf("ignored new leader event - state=%v thisSessionId=%d targetSessionId=%d leaderMemberId=%d leaderTermId=%d",
 			ac.state, ac.clusterSessionId, e.ClusterSessionId, e.LeaderMemberId, e.LeadershipTermId)
 	}
+	return false
 }
 
 func (ac *AeronCluster) onSessionEvent(buffer *atomic.Buffer, offset, length int32, version, blockLength uint16) {
