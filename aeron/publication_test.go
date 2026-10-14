@@ -112,6 +112,15 @@ func TestNewPublication(t *testing.T) {
 		"Expected publication to advance to position %d", srcBuffer.Capacity()+logbuffer.DataFrameHeader.Length)
 }
 
+func TestPublicationPositionLimit(t *testing.T) {
+	pub, _ := newClaimTestPublication(t)
+	pub.pubLimit.set(4096)
+
+	require.EqualValues(t, 4096, pub.PositionLimit())
+	pub.isClosed.Set(true)
+	require.EqualValues(t, PublicationClosed, pub.PositionLimit())
+}
+
 func TestPublication_Offer(t *testing.T) {
 	cncName, meta := prepareCnc(t)
 	defer require.NoError(t, os.Remove(cncName))

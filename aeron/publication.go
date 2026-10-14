@@ -179,6 +179,15 @@ func (pub *Publication) Position() int64 {
 	return computeTermBeginPosition(termId, pub.positionBitsToShift, pub.initialTermID) + termOffset
 }
 
+// PositionLimit returns the position beyond which this publication will be
+// back pressured, or PublicationClosed when the publication is closed.
+func (pub *Publication) PositionLimit() int64 {
+	if pub.IsClosed() {
+		return PublicationClosed
+	}
+	return pub.pubLimit.get()
+}
+
 // Offer is the primary send mechanism on Publication
 func (pub *Publication) Offer(buffer *atomic.Buffer, offset int32, length int32, reservedValueSupplier term.ReservedValueSupplier) int64 {
 	if pub.IsClosed() {

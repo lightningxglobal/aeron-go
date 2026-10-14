@@ -43,11 +43,15 @@ func NewPosition(buffer *atomic.Buffer, id int32) Position {
 
 //go:norace
 func (pos *Position) get() int64 {
-	p := pos.buffer.GetInt64(pos.offset)
+	// The media driver owns publication limits in shared memory. Match Agrona's
+	// ReadablePosition.getVolatile so Offer observes driver updates.
+	p := pos.buffer.GetInt64Volatile(pos.offset)
 	return p
 }
 
 //go:norace
 func (pos *Position) set(value int64) {
-	pos.buffer.PutInt64(pos.offset, value)
+	// Subscriber progress is consumed by the media driver. Match Agrona's
+	// Position.setRelease so the driver observes progress before reopening flow control.
+	pos.buffer.PutInt64Ordered(pos.offset, value)
 }
