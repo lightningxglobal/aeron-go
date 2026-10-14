@@ -44,22 +44,29 @@ const (
 
 var logger = logging.MustGetLogger("cluster")
 
+var (
+	errSnapshotRecordingStopped = errors.New("snapshot recording stopped before reaching target position")
+	errSnapshotRecordingTimeout = errors.New("snapshot recording timed out before reaching target position")
+)
+
 type snapshotArchive interface {
 	StartReplay(int64, int64, int64, string, int32) (int64, error)
 	AddSubscription(string, int32) (*aeron.Subscription, error)
 	AddRecordedPublication(string, int32) (*aeron.Publication, error)
+	PollForErrorResponse() (int, error)
 	Close() error
 }
 
 type snapshotTestOps struct {
-	archiveFactory    func(*archive.Options, *aeron.Context, *aeron.Aeron) (snapshotArchive, error)
-	awaitImage        func(int32, *aeron.Subscription) aeron.Image
-	replay            func(aeron.Image) error
-	closeSubscription func(*aeron.Subscription) error
-	awaitRecordingID  func(int32) (int64, error)
-	write             func(*aeron.Publication, int64, int64) error
-	offer             func([]byte) int64
-	closePublication  func(*aeron.Publication) error
+	archiveFactory         func(*archive.Options, *aeron.Context, *aeron.Aeron) (snapshotArchive, error)
+	awaitImage             func(int32, *aeron.Subscription) aeron.Image
+	replay                 func(aeron.Image) error
+	closeSubscription      func(*aeron.Subscription) error
+	awaitRecordingID       func(int32) (int64, error)
+	awaitRecordingComplete func(snapshotArchive, int32, int64, *aeron.Publication) error
+	write                  func(*aeron.Publication, int64, int64) error
+	offer                  func([]byte) int64
+	closePublication       func(*aeron.Publication) error
 }
 
 type clientSessionTestOps struct {
@@ -831,7 +838,59 @@ func (agent *ClusteredServiceAgent) takeSnapshot(logPos int64, leadershipTermId 
 	if err = agent.writeSnapshot(pub, logPos, leadershipTermId); err != nil {
 		return 0, err
 	}
+	if err = agent.awaitSnapshotRecordingComplete(arch, pub.SessionID(), recordingId, pub); err != nil {
+		return 0, err
+	}
 	return recordingId, nil
+}
+
+func (agent *ClusteredServiceAgent) awaitSnapshotRecordingComplete(
+	arch snapshotArchive,
+	sessionID int32,
+	recordingID int64,
+	publication *aeron.Publication,
+) error {
+	if agent.snapshotTestOps != nil && agent.snapshotTestOps.awaitRecordingComplete != nil {
+		return agent.snapshotTestOps.awaitRecordingComplete(arch, sessionID, recordingID, publication)
+	}
+	return agent.awaitSnapshotRecordingPosition(arch, sessionID, recordingID, publication.Position())
+}
+
+func (agent *ClusteredServiceAgent) awaitSnapshotRecordingPosition(
+	arch snapshotArchive,
+	sessionID int32,
+	recordingID int64,
+	targetPosition int64,
+) error {
+	counterID := archive.FindCounterIdBySession(agent.counters, sessionID)
+	if counterID == NullValue || archive.GetRecordingId(agent.counters, counterID) != recordingID {
+		return fmt.Errorf("snapshot recording counter unavailable for recordingId=%d sessionId=%d", recordingID, sessionID)
+	}
+	start := time.Now()
+	for time.Since(start) < agent.opts.Timeout {
+		if agent.counters.GetCounterValue(counterID) >= targetPosition {
+			return nil
+		}
+		if _, err := arch.PollForErrorResponse(); err != nil {
+			return fmt.Errorf("snapshot recordingId=%d failed: %w", recordingID, err)
+		}
+		if !archive.IsRecordingActive(agent.counters, counterID, recordingID) {
+			return fmt.Errorf(
+				"%w: recordingId=%d targetPosition=%d",
+				errSnapshotRecordingStopped,
+				recordingID,
+				targetPosition,
+			)
+		}
+		agent.Idle(0)
+	}
+	return fmt.Errorf(
+		"%w: recordingId=%d sessionId=%d targetPosition=%d",
+		errSnapshotRecordingTimeout,
+		recordingID,
+		sessionID,
+		targetPosition,
+	)
 }
 
 func (agent *ClusteredServiceAgent) snapshotRecordingID(sessionID int32) (int64, error) {

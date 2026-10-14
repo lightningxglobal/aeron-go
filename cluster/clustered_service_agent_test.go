@@ -3,10 +3,14 @@ package cluster
 import (
 	"errors"
 	"testing"
+	"time"
 
 	"github.com/lirm/aeron-go/aeron"
+	"github.com/lirm/aeron-go/aeron/atomic"
+	"github.com/lirm/aeron-go/aeron/counters"
 	"github.com/lirm/aeron-go/aeron/idlestrategy"
 	"github.com/lirm/aeron-go/archive"
+	"github.com/lirm/aeron-go/cluster/codecs"
 )
 
 func TestClusteredServiceAgentCallsDutyHookWithoutFragments(t *testing.T) {
@@ -70,6 +74,8 @@ type snapshotArchiveStub struct {
 	addSubErr      error
 	addPubErr      error
 	closeErr       error
+	pollErr        error
+	poll           func()
 	closeCalls     int
 }
 
@@ -81,6 +87,12 @@ func (s *snapshotArchiveStub) AddSubscription(string, int32) (*aeron.Subscriptio
 }
 func (s *snapshotArchiveStub) AddRecordedPublication(string, int32) (*aeron.Publication, error) {
 	return &aeron.Publication{}, s.addPubErr
+}
+func (s *snapshotArchiveStub) PollForErrorResponse() (int, error) {
+	if s.poll != nil {
+		s.poll()
+	}
+	return 0, s.pollErr
 }
 func (s *snapshotArchiveStub) Close() error {
 	s.closeCalls++
@@ -164,7 +176,7 @@ func TestClusteredServiceAgentTakeSnapshotJoinsOperationAndCloseErrors(t *testin
 
 func TestClusteredServiceAgentTakeSnapshotSuccessClosesResources(t *testing.T) {
 	arch := &snapshotArchiveStub{}
-	writeCalls, pubCloseCalls := 0, 0
+	writeCalls, awaitCompleteCalls, pubCloseCalls := 0, 0, 0
 	agent := &ClusteredServiceAgent{
 		opts:     &Options{ArchiveOptions: archive.DefaultOptions(), SnapshotChannel: "aeron:ipc", SnapshotStreamId: 2},
 		aeronCtx: aeron.NewContext(), aeronClient: &aeron.Aeron{},
@@ -172,6 +184,16 @@ func TestClusteredServiceAgentTakeSnapshotSuccessClosesResources(t *testing.T) {
 			archiveFactory:   func(*archive.Options, *aeron.Context, *aeron.Aeron) (snapshotArchive, error) { return arch, nil },
 			awaitRecordingID: func(int32) (int64, error) { return 91, nil },
 			write:            func(*aeron.Publication, int64, int64) error { writeCalls++; return nil },
+			awaitRecordingComplete: func(_ snapshotArchive, sessionID int32, recordingID int64, _ *aeron.Publication) error {
+				awaitCompleteCalls++
+				if recordingID != 91 {
+					t.Fatalf("recording ID = %d, want 91", recordingID)
+				}
+				if pubCloseCalls != 0 {
+					t.Fatal("publication closed before snapshot recording completed")
+				}
+				return nil
+			},
 			closePublication: func(*aeron.Publication) error { pubCloseCalls++; return nil },
 		},
 	}
@@ -179,7 +201,92 @@ func TestClusteredServiceAgentTakeSnapshotSuccessClosesResources(t *testing.T) {
 	if err != nil || recordingID != 91 {
 		t.Fatalf("takeSnapshot = (%d, %v), want (91, nil)", recordingID, err)
 	}
-	if writeCalls != 1 || pubCloseCalls != 1 || arch.closeCalls != 1 {
-		t.Fatalf("calls = write:%d publicationClose:%d archiveClose:%d, want 1 each", writeCalls, pubCloseCalls, arch.closeCalls)
+	if writeCalls != 1 || awaitCompleteCalls != 1 || pubCloseCalls != 1 || arch.closeCalls != 1 {
+		t.Fatalf("calls = write:%d awaitComplete:%d publicationClose:%d archiveClose:%d, want 1 each", writeCalls, awaitCompleteCalls, pubCloseCalls, arch.closeCalls)
 	}
+}
+
+func TestClusteredServiceAgentDoesNotAcknowledgeIncompleteSnapshotRecording(t *testing.T) {
+	want := errors.New("snapshot recording stalled")
+	arch := &snapshotArchiveStub{}
+	pubCloseCalls := 0
+	agent := &ClusteredServiceAgent{
+		opts:     &Options{ArchiveOptions: archive.DefaultOptions(), SnapshotChannel: "aeron:ipc", SnapshotStreamId: 2},
+		aeronCtx: aeron.NewContext(), aeronClient: &aeron.Aeron{},
+		snapshotTestOps: &snapshotTestOps{
+			archiveFactory:         func(*archive.Options, *aeron.Context, *aeron.Aeron) (snapshotArchive, error) { return arch, nil },
+			awaitRecordingID:       func(int32) (int64, error) { return 91, nil },
+			write:                  func(*aeron.Publication, int64, int64) error { return nil },
+			awaitRecordingComplete: func(snapshotArchive, int32, int64, *aeron.Publication) error { return want },
+			closePublication:       func(*aeron.Publication) error { pubCloseCalls++; return nil },
+		},
+	}
+	agent.onServiceAction(11, 10, 12, codecs.ClusterAction.SNAPSHOT)
+	if pubCloseCalls != 1 || arch.closeCalls != 1 {
+		t.Fatalf("close calls = publication:%d archive:%d, want 1 each", pubCloseCalls, arch.closeCalls)
+	}
+	if agent.nextAckId != 0 {
+		t.Fatalf("next ACK ID = %d, want 0 after failed snapshot", agent.nextAckId)
+	}
+}
+
+func TestClusteredServiceAgentWaitsForSnapshotRecordingPosition(t *testing.T) {
+	const sessionID int32 = 17
+	const recordingID int64 = 91
+	const targetPosition int64 = 128
+
+	newAgent := func(position int64, timeout time.Duration) (*ClusteredServiceAgent, *atomic.Buffer, *atomic.Buffer) {
+		values := atomic.MakeBuffer(make([]byte, 2*counters.CounterLength))
+		metadata := atomic.MakeBuffer(make([]byte, 2*counters.MetadataLength))
+		metadata.PutInt32Ordered(0, counters.RecordAllocated)
+		metadata.PutInt32(counters.TypeIdOffset, archive.RECORDING_POSITION_COUNTER_TYPE_ID)
+		metadata.PutInt64(counters.KeyOffset+archive.RECORDING_ID_OFFSET, recordingID)
+		metadata.PutInt32(counters.KeyOffset+archive.SESSION_ID_OFFSET, sessionID)
+		values.PutInt64Ordered(0, position)
+		return &ClusteredServiceAgent{
+			opts:                     &Options{Timeout: timeout, IdleStrategy: idlestrategy.Busy{}},
+			counters:                 counters.NewReader(values, metadata),
+			cachedTimeMs:             time.Now().UnixMilli(),
+			markFileUpdateDeadlineMs: 1<<63 - 1,
+		}, values, metadata
+	}
+
+	t.Run("delayed completion", func(t *testing.T) {
+		agent, values, _ := newAgent(targetPosition-1, time.Second)
+		polls := 0
+		arch := &snapshotArchiveStub{poll: func() {
+			polls++
+			values.PutInt64Ordered(0, targetPosition)
+		}}
+		if err := agent.awaitSnapshotRecordingPosition(arch, sessionID, recordingID, targetPosition); err != nil {
+			t.Fatalf("await snapshot recording: %v", err)
+		}
+		if polls != 1 {
+			t.Fatalf("Archive polls = %d, want 1 before completion", polls)
+		}
+	})
+
+	t.Run("archive error", func(t *testing.T) {
+		want := errors.New("archive recorder failed")
+		agent, _, _ := newAgent(targetPosition-1, time.Second)
+		err := agent.awaitSnapshotRecordingPosition(&snapshotArchiveStub{pollErr: want}, sessionID, recordingID, targetPosition)
+		if !errors.Is(err, want) {
+			t.Fatalf("await snapshot recording error = %v, want %v", err, want)
+		}
+	})
+
+	t.Run("recording stops", func(t *testing.T) {
+		agent, _, metadata := newAgent(targetPosition-1, time.Second)
+		arch := &snapshotArchiveStub{poll: func() { metadata.PutInt32Ordered(0, counters.RecordReclaimed) }}
+		if err := agent.awaitSnapshotRecordingPosition(arch, sessionID, recordingID, targetPosition); err == nil || !errors.Is(err, errSnapshotRecordingStopped) {
+			t.Fatalf("await snapshot recording error = %v, want %v", err, errSnapshotRecordingStopped)
+		}
+	})
+
+	t.Run("timeout", func(t *testing.T) {
+		agent, _, _ := newAgent(targetPosition-1, 0)
+		if err := agent.awaitSnapshotRecordingPosition(&snapshotArchiveStub{}, sessionID, recordingID, targetPosition); err == nil || !errors.Is(err, errSnapshotRecordingTimeout) {
+			t.Fatalf("await snapshot recording error = %v, want %v", err, errSnapshotRecordingTimeout)
+		}
+	})
 }
