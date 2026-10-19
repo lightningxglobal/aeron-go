@@ -17,7 +17,6 @@ package memmap
 import (
 	"errors"
 	"fmt"
-	"log"
 	"os"
 	"sync"
 	"syscall"
@@ -106,12 +105,11 @@ func NewFile(filename string, offset int64, length int) (*File, error) {
 	defer f.Close()
 
 	_, err = f.Seek(int64(length-1), 0)
-	if err != nil {
-		log.Fatal(err)
+	if err == nil {
+		_, err = f.Write([]byte("\000"))
 	}
-	_, err = f.Write([]byte("\000"))
 	if err != nil {
-		log.Fatal(err)
+		return nil, removeHalfCreated(f, filename, fmt.Errorf("memmap: extend %s to %d bytes: %w", filename, length, err))
 	}
 
 	mmap, err := doMap(f, offset, length)
@@ -121,6 +119,22 @@ func NewFile(filename string, offset int64, length int) (*File, error) {
 	logger.Debugf("Mapped a new file @%v for %d", mmap.mmap, mmap.size)
 
 	return mmap, err
+}
+
+// removeHalfCreated deletes the file NewFile could not extend, so a later start
+// does not mistake it for a valid mapping. Only a regular file is removed;
+// device files and other non-regular targets are left alone.
+func removeHalfCreated(f *os.File, filename string, err error) error {
+	info, statErr := f.Stat()
+	if statErr != nil {
+		return errors.Join(err, statErr)
+	}
+	if info.Mode().IsRegular() {
+		if removeErr := os.Remove(filename); removeErr != nil {
+			return errors.Join(err, removeErr)
+		}
+	}
+	return err
 }
 
 // GetMemoryPtr return the pointer to the mapped region of the file

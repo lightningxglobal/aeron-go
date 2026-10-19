@@ -75,12 +75,47 @@ type agentTermination struct {
 	err    error
 }
 
+func (reason terminationReason) String() string {
+	switch reason {
+	case terminationStopRequested:
+		return "stop requested"
+	case terminationAeronClosed:
+		return "aeron closed"
+	case terminationReclaimed:
+		return "commit position reclaimed"
+	case terminationPosition:
+		return "termination position"
+	case terminationFailure:
+		return "failure"
+	default:
+		return fmt.Sprintf("reason(%d)", uint8(reason))
+	}
+}
+
+// Error describes the sentinel should it ever escape StartAndRun or DoWork, so
+// the panic message names the reason instead of printing a pointer.
+func (t agentTermination) Error() string {
+	if t.err == nil {
+		return "cluster: service agent termination: " + t.reason.String()
+	}
+	return fmt.Sprintf("cluster: service agent termination: %s: %v", t.reason, t.err)
+}
+
 func throwTermination(reason terminationReason, err error) {
 	panic(agentTermination{reason: reason, err: err})
 }
 
 func throwFailure(err error) {
 	throwTermination(terminationFailure, err)
+}
+
+// FailService terminates the service agent with a fatal service failure:
+// StartAndRun returns a *ClusterTermination whose Err is err (or err joined
+// with the runtime loss visible at exit). It never returns. Call it only on the
+// agent thread, from a ClusteredService callback or the ServiceDutyHook; the
+// sentinel it raises is recovered only by StartAndRun and DoWork.
+func FailService(err error) {
+	throwFailure(err)
 }
 
 // stopFlag owns a whole cache line: it is written once by a foreign goroutine
