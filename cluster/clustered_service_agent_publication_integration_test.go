@@ -103,7 +103,7 @@ func TestClusteredServiceAgentResponsePublicationRealDriverCycles(t *testing.T) 
 		sessionMsgHdrBuffer: codecs.MakeClusterMessageBuffer(SessionMessageHeaderTemplateId, SessionMessageHdrBlockLength),
 	}
 	agent.sessionMsgHdrBuffer.PutInt64(SBEHeaderLength, 7)
-	t.Cleanup(agent.onClose)
+	t.Cleanup(func() { agent.onClose(terminationFailure) })
 	awaitResponseCounterGroups(t, "initial baseline", reader, streams, receivers, nil)
 	sessions := make([]*containerClientSession, 2)
 	for i := range sessions {
@@ -183,8 +183,8 @@ func TestClusteredServiceAgentResponsePublicationRealDriverCycles(t *testing.T) 
 		t.Fatal("sequenced session close did not release only the closed session")
 	}
 	awaitResponseCounterGroups(t, "sequenced session close", reader, streams, receivers, groups[1:])
-	agent.onClose()
-	agent.onClose()
+	agent.onClose(terminationFailure)
+	agent.onClose(terminationFailure)
 	if !handles[1].IsClosed() || sessions[1].response != nil {
 		t.Fatal("onClose retained the remaining response handle")
 	}

@@ -75,7 +75,7 @@ func TestClusteredServiceAgentRealDriverStartupLeaderKeepsRestoredSessionsDiscon
 				proxy: newConsensusModuleProxy(opts, ackPub), markFile: &ClusterMarkFile{flyweight: markHeader},
 				sessionMsgHdrBuffer: codecs.MakeClusterMessageBuffer(SessionMessageHeaderTemplateId, SessionMessageHdrBlockLength),
 			}
-			t.Cleanup(agent.onClose)
+			t.Cleanup(func() { agent.onClose(terminationFailure) })
 			session := &containerClientSession{id: 41, responseChannel: "aeron:ipc", responseStreamId: 104, agent: agent, isClosing: true}
 			agent.addSessionFromSnapshot(session)
 			closingAtCallback, connectedAtCallback := true, false

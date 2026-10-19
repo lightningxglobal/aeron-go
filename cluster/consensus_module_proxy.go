@@ -23,6 +23,8 @@ type consensusModuleProxy struct {
 	buffer        *atomic.Buffer
 	// Optional override confined to close requests; normal offers stay concrete.
 	closeOffer func(*atomic.Buffer, int32, int32) int64
+	// Optional test override for single-buffer offers (requests and acks).
+	testOffer func(*atomic.Buffer, int32, int32) int64
 }
 
 func newConsensusModuleProxy(
@@ -59,9 +61,38 @@ func (proxy *consensusModuleProxy) serviceAckRequest(
 		serviceID,
 	)
 	if err != nil {
-		panic(err)
+		throwFailure(err)
 	}
 	proxy.send(bytes)
+}
+
+// tryServiceAckRequest makes one offer attempt and reports failure instead of
+// raising it; termination acks are best effort (Java terminate).
+func (proxy *consensusModuleProxy) tryServiceAckRequest(
+	logPosition int64,
+	timestamp int64,
+	ackID int64,
+	relevantID int64,
+	serviceID int32,
+) bool {
+	bytes, err := codecs.ServiceAckRequestPacket(
+		proxy.marshaller,
+		proxy.rangeChecking,
+		logPosition,
+		timestamp,
+		ackID,
+		relevantID,
+		serviceID,
+	)
+	if err != nil {
+		logger.Errorf("termination ack encode failed: %v", err)
+		return false
+	}
+	buffer := atomic.MakeBuffer(bytes)
+	if proxy.testOffer != nil {
+		return proxy.testOffer(buffer, 0, buffer.Capacity()) >= 0
+	}
+	return proxy.publication.Offer(buffer, 0, buffer.Capacity(), nil) >= 0
 }
 
 func (proxy *consensusModuleProxy) closeSessionRequest(
@@ -74,7 +105,7 @@ func (proxy *consensusModuleProxy) closeSessionRequest(
 		clusterSessionId,
 	)
 	if err != nil {
-		panic(err)
+		throwFailure(err)
 	}
 	buffer := atomic.MakeBuffer(bytes)
 	for i := 0; i < 3; i++ {
@@ -88,7 +119,7 @@ func (proxy *consensusModuleProxy) closeSessionRequest(
 			return true
 		}
 		if result != aeron.BackPressured && result != aeron.AdminAction {
-			panic(fmt.Sprintf("offer failed, result=%d", result))
+			throwFailure(fmt.Errorf("offer failed, result=%d", result))
 		}
 	}
 	return false
@@ -127,11 +158,15 @@ func (proxy *consensusModuleProxy) send(payload []byte) {
 func (proxy *consensusModuleProxy) offer(buffer *atomic.Buffer, offset, length int32) int64 {
 	var result int64
 	for i := 0; i < 3; i++ {
-		result = proxy.publication.Offer(buffer, offset, length, nil)
+		if proxy.testOffer != nil {
+			result = proxy.testOffer(buffer, offset, length)
+		} else {
+			result = proxy.publication.Offer(buffer, offset, length, nil)
+		}
 		if result >= 0 {
 			break
 		} else if result == aeron.NotConnected || result == aeron.PublicationClosed || result == aeron.MaxPositionExceeded {
-			panic(fmt.Sprintf("offer failed, result=%d", result))
+			throwFailure(fmt.Errorf("offer failed, result=%d", result))
 		}
 	}
 	return result
@@ -147,7 +182,7 @@ func (proxy *consensusModuleProxy) Offer2(
 		if result >= 0 {
 			break
 		} else if result == aeron.NotConnected || result == aeron.PublicationClosed || result == aeron.MaxPositionExceeded {
-			panic(fmt.Sprintf("offer failed, result=%d", result))
+			throwFailure(fmt.Errorf("offer failed, result=%d", result))
 		}
 	}
 	return result

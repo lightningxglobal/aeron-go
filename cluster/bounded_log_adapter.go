@@ -14,6 +14,8 @@ package cluster
 
 import (
 	"bytes"
+	"fmt"
+
 	"github.com/lirm/aeron-go/aeron"
 	"github.com/lirm/aeron-go/aeron/atomic"
 	"github.com/lirm/aeron-go/aeron/logbuffer"
@@ -123,7 +125,7 @@ func (adapter *boundedLogAdapter) onMessage(
 			event.EncodedPrincipal,
 		)
 		if err != nil {
-			panic("boundedLogAdapter: session open error: " + err.Error())
+			throwFailure(fmt.Errorf("boundedLogAdapter: session open error: %w", err))
 		}
 	case sessionCloseTemplateId:
 		leadershipTermId := buffer.GetInt64(offset)

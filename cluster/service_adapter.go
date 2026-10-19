@@ -2,22 +2,33 @@ package cluster
 
 import (
 	"bytes"
+	"errors"
 
-	"github.com/lirm/aeron-go/aeron"
 	"github.com/lirm/aeron-go/aeron/atomic"
 	"github.com/lirm/aeron-go/aeron/logbuffer"
+	"github.com/lirm/aeron-go/aeron/logbuffer/term"
 	"github.com/lirm/aeron-go/cluster/codecs"
 )
+
+type serviceSubscription interface {
+	IsClosed() bool
+	Poll(handler term.FragmentHandler, fragmentLimit int) int
+}
 
 type serviceAdapter struct {
 	marshaller   *codecs.SbeGoMarshaller
 	agent        *ClusteredServiceAgent
-	subscription *aeron.Subscription
+	subscription serviceSubscription
 }
+
+var errServiceSubscriptionClosed = errors.New("service control subscription closed")
 
 func (adapter *serviceAdapter) poll() int {
 	if adapter.subscription.IsClosed() {
-		panic("subscription closed")
+		if runtime := adapter.agent.aeronRuntime; runtime != nil && runtime.IsClosed() {
+			throwTermination(terminationAeronClosed, nil)
+		}
+		throwFailure(errServiceSubscriptionClosed)
 	}
 	return adapter.subscription.Poll(adapter.onFragment, 10)
 }

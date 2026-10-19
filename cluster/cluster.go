@@ -15,7 +15,8 @@ type Cluster interface {
 	// CloseClientSession requests asynchronous closure of a known session. It returns
 	// true when sent or already closing, false after three back-pressured or admin
 	// action offers, and ErrUnknownClientSession for an unknown ID. Permanent
-	// publication failures panic, as with the other consensus module requests.
+	// publication failures terminate the agent, as with the other consensus
+	// module requests; StartAndRun then returns a *ClusterTermination.
 	// Call from the service agent thread; a successful request leaves the session
 	// visible until its sequenced close event arrives.
 	CloseClientSession(id int64) (bool, error)

@@ -34,6 +34,7 @@ type image struct {
 	closeMu            sync.Mutex
 	isClosed           atomic.Bool
 	isEos              bool
+	finalEosPosition   int64
 
 	termLengthMask             int32
 	positionBitsToShift        uint8
@@ -238,6 +239,17 @@ func (image *image) JoinPosition() int64 {
 	return image.joinPosition
 }
 
+// EndOfStreamPosition returns the end-of-stream position the driver recorded
+// in the log metadata: math.MaxInt64 until the publication ends, then the
+// producer position at which it ended. After Close it returns the value the
+// metadata held when the image was closed, not the consumed position.
+func (image *image) EndOfStreamPosition() int64 {
+	if image.IsClosed() {
+		return image.finalEosPosition
+	}
+	return image.logBuffers.Meta().EndOfStreamPosOff.Get()
+}
+
 // IsEndOfStream returns if the current consumed position at the end of the stream?
 func (image *image) IsEndOfStream() bool {
 	if image.IsClosed() {
@@ -282,8 +294,8 @@ func (image *image) Close() error {
 	var err error
 	if !image.IsClosed() {
 		image.finalPosition = image.subscriberPosition.get()
-		image.isEos = image.finalPosition >=
-			image.logBuffers.Meta().EndOfStreamPosOff.Get()
+		image.finalEosPosition = image.logBuffers.Meta().EndOfStreamPosOff.Get()
+		image.isEos = image.finalPosition >= image.finalEosPosition
 		// Publish the complete final snapshot before closed readers can use it.
 		image.isClosed.Set(true)
 		logger.Debugf("Closing %v", image)

@@ -16,6 +16,9 @@ public final class GoServiceConsensusDriver
 {
     static Path root;
     static volatile boolean start, stop, faultInjected;
+    // Service stopping phase: entered by SERVICES_STOPPING before the Go helpers
+    // are asked to stop (RequestStop) and left only when STOP completes.
+    static volatile boolean servicesStopping;
     record Request(long sequence, String action, int member, long term) {}
     record State(String phase, long sequence, int member, long term, long role,
         long time, boolean cmRunning, boolean aeronRunning, String error) {}
@@ -39,8 +42,30 @@ public final class GoServiceConsensusDriver
         String message = ex.getMessage();
         return message.equals("WARN - leader heartbeat timeout") ||
             message.equals("WARN - inactive follower quorum") ||
+            // ConsensusModuleAgent.java:2072-2079: a follower whose log recording
+            // stopped at the old leader's end of stream (after the old leader's
+            // service closed its spy, see TestGoServiceHAQuorumLossClosesLeaderLog).
+            message.equals("WARN - log recording stopped: eos=true") ||
             message.matches("WARN - quorum position went backwards: leaderCommitPosition=[0-9]+ quorumPosition=[0-9]+") ||
             message.matches("WARN - followerLogAwait - joinPosition=[0-9]+ greater than logPosition=[0-9]+");
+    }
+
+    static final String SERVICE_CLIENT_CLOSED = "WARN - Aeron client in service closed unexpectedly: serviceId=0";
+
+    /**
+     * Design O1 (the service stops before its consensus module): the consensus module logs that the
+     * service's Aeron client closed, then terminates unexpectedly. Each is expected at most once per
+     * member, only inside the service stopping phase, and the termination only after that WARN.
+     * Dormant while owners quiesce before the services stop: neither event is then produced.
+     */
+    static boolean isExpectedStopEvent(Throwable ex, boolean stopping, int earlierWarnings, int earlierTerminations)
+    {
+        if (!stopping) { return false; }
+        if (ex instanceof io.aeron.cluster.client.ClusterEvent &&
+            ((io.aeron.cluster.client.ClusterEvent)ex).category() == io.aeron.exceptions.AeronException.Category.WARN)
+        { return earlierWarnings == 0 && SERVICE_CLIENT_CLOSED.equals(ex.getMessage()); }
+        return ex instanceof io.aeron.cluster.service.ClusterTerminationException &&
+            earlierWarnings == 1 && earlierTerminations == 0 && "unexpected termination".equals(ex.getMessage());
     }
 
     static final class Owner implements Runnable
@@ -50,6 +75,7 @@ public final class GoServiceConsensusDriver
         volatile State state;
         volatile Request request;
         final AtomicReference<Throwable> error = new AtomicReference<>();
+        int stopWarnings, stopTerminations;
         Owner(int id, int port) { this.id = id; this.port = port; }
         void publish(String phase, long sequence, ConsensusModule cm) throws Exception
         {
@@ -79,7 +105,12 @@ public final class GoServiceConsensusDriver
                 c.errorHandler(ex -> {
                     ex.printStackTrace();
                     // Only source-verified events after an accepted fault are expected.
-                    if (!isExpectedElectionWarning(ex, faultInjected))
+                    if (isExpectedStopEvent(ex, servicesStopping, stopWarnings, stopTerminations))
+                    {
+                        if (ex instanceof io.aeron.cluster.service.ClusterTerminationException) { stopTerminations++; }
+                        else { stopWarnings++; }
+                    }
+                    else if (!isExpectedElectionWarning(ex, faultInjected))
                     { error.compareAndSet(null, ex); }
                 });
                 c.mediaDriverContext().threadingMode(ThreadingMode.SHARED)
@@ -123,13 +154,21 @@ public final class GoServiceConsensusDriver
                 String phase = "CM_STARTED";
                 while (!stop)
                 {
+                    if (servicesStopping)
+                    {
+                        // Quiesce before any helper stops: the consensus module is never invoked again, so
+                        // it cannot terminate underneath this thread and no counter is read after close.
+                        publish("QUIESCED", sequence, cm);
+                        while (!stop) { Thread.sleep(1); }
+                        break;
+                    }
                     Request r = request;
                     if (r != null && r.sequence > sequence)
                     {
                         sequence = r.sequence;
                         if (r.action.equals("PAUSE") && (ctx.clusterNodeRoleCounter().get() != 2 || ctx.leadershipTermIdCounter().get() != r.term))
                         { phase = "REJECTED"; }
-                        else { paused = r.action.equals("PAUSE"); if (paused) { faultInjected = true; } phase = paused ? "PAUSED" : "RESUMED"; }
+                        else { paused = r.action.startsWith("PAUSE"); if (paused) { faultInjected = true; } phase = paused ? "PAUSED" : "RESUMED"; }
                         nextPublish = 0;
                     }
                     if (paused) { ctx.aeron().conductorAgentInvoker().invoke(); }
@@ -191,7 +230,19 @@ public final class GoServiceConsensusDriver
                         {
                             case "START_CM": start = true; break;
                             case "STOP": stop = true; break;
-                            case "PAUSE": case "RESUME":
+                            case "SERVICES_STOPPING":
+                                servicesStopping = true;
+                                long quiesceDeadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(4);
+                                while (Arrays.stream(owners).anyMatch(o -> o.state == null || !o.state.phase.equals("QUIESCED")))
+                                {
+                                    for (Owner o : owners)
+                                    { if (o.error.get() != null) { throw new IllegalStateException("quiesce failure", o.error.get()); } }
+                                    if (System.nanoTime() > quiesceDeadline) { throw new IllegalStateException("quiesce deadline"); }
+                                    Thread.sleep(1);
+                                }
+                                break;
+                            // PAUSEF pauses any member (no leader/term check), e.g. followers.
+                            case "PAUSE": case "PAUSEF": case "RESUME":
                                 int member = Integer.parseInt(fields[2]);
                                 owners[member].request = new Request(sequence, fields[1], member, Long.parseLong(fields[3])); break;
                             default: throw new IllegalArgumentException("unknown command");

@@ -1,6 +1,7 @@
 package aeron
 
 import (
+	"math"
 	"runtime"
 	"testing"
 
@@ -79,4 +80,27 @@ func newImageCloseTestFixture(endPosition int64) *image {
 	position := NewPosition(atomic.MakeBuffer(make([]byte, 128)), 0)
 	position.set(64)
 	return &image{logBuffers: buffers, subscriberPosition: position}
+}
+
+// EndOfStreamPosition reports the driver's end-of-stream position, not the
+// consumed position, both before and after Close.
+func TestImageEndOfStreamPositionIsTheMetadataValueBeforeAndAfterClose(t *testing.T) {
+	img := newImageCloseTestFixture(math.MaxInt64)
+	if got := img.EndOfStreamPosition(); got != math.MaxInt64 {
+		t.Fatalf("open image without end of stream = %d, want MaxInt64", got)
+	}
+	img.logBuffers.Meta().EndOfStreamPosOff.Set(800)
+	if got := img.EndOfStreamPosition(); got != 800 {
+		t.Fatalf("open image end of stream = %d, want 800", got)
+	}
+	if err := img.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	if got := img.EndOfStreamPosition(); got != 800 || img.Position() != 64 {
+		t.Fatalf("closed image end of stream = %d position = %d, want 800 and 64", got, img.Position())
+	}
+	img.logBuffers.Meta().EndOfStreamPosOff.Set(1024)
+	if got := img.EndOfStreamPosition(); got != 800 {
+		t.Fatalf("closed image end of stream changed to %d", got)
+	}
 }

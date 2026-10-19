@@ -55,6 +55,7 @@ type haStatus struct {
 	Offer                 int64
 	Handle                *haHandle
 	Retired               []haHandle
+	LeaderLogEnds         int
 }
 
 func haRead(path string, value any) bool {
@@ -625,6 +626,23 @@ func (f *haFixture) stopAndReap(grace time.Duration) {
 	f.stopped = true
 	if f.client != nil {
 		f.client.CloseLocal()
+	}
+	// Service stopping phase (design O1): quiesce every consensus module owner
+	// before the helpers stop, so a module never runs after its service's Aeron
+	// client closes. Only inside this phase may each module log that close once.
+	f.command("SERVICES_STOPPING", 0, 0)
+	quiesced := false
+	for deadline := time.Now().Add(grace); !quiesced && time.Now().Before(deadline); time.Sleep(time.Millisecond) {
+		quiesced = true
+		for i := range f.manifest.Members {
+			var owner haOwner
+			if !haRead(filepath.Join(f.root, fmt.Sprintf("owner-%d.json", i)), &owner) || owner.Phase != "QUIESCED" {
+				quiesced = false
+			}
+		}
+	}
+	if !quiesced {
+		f.t.Errorf("consensus module owners did not quiesce before the service stop")
 	}
 	if err := os.WriteFile(filepath.Join(f.root, "stop-services"), nil, 0600); err != nil {
 		f.t.Errorf("stop helpers: %v", err)

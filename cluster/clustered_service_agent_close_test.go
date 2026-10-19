@@ -158,8 +158,9 @@ func TestCloseClientSessionStopsAtPermanentOfferFailure(t *testing.T) {
 		t.Run(fmt.Sprint(result), func(t *testing.T) {
 			agent, session, attempts := newCloseSessionAgent(t, aeron.BackPressured, result, 1)
 			defer func() {
-				if p := recover(); p != fmt.Sprintf("offer failed, result=%d", result) {
-					t.Fatalf("panic = %v, want permanent offer error for %d", p, result)
+				p, ok := recover().(agentTermination)
+				if !ok || p.reason != terminationFailure || p.err == nil || p.err.Error() != fmt.Sprintf("offer failed, result=%d", result) {
+					t.Fatalf("panic = %v, want permanent offer termination for %d", p, result)
 				}
 				if *attempts != 2 || session.IsClosing() {
 					t.Fatalf("offers = %d, closing = %v; want two offers and open session", *attempts, session.IsClosing())

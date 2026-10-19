@@ -27,16 +27,26 @@ must publish `HELPER_CONSTRUCTED` before the coordinator writes `START_CM`.
 `CM_STARTED` and real recovery/log join/catchup precede client connection.
 
 The atomic `command` file contains a monotonic sequence, action, member and
-expected term. Actions are `START_CM`, `PAUSE`, `RESUME` and `STOP`. Owners
-validate the current leader/term at a duty boundary. `PAUSED` is acknowledged
+expected term. Actions are `START_CM`, `PAUSE`, `PAUSEF`, `RESUME`, `SERVICES_STOPPING` and
+`STOP`.
+Owners validate the current leader/term for `PAUSE` at a duty boundary; `PAUSEF`
+pauses any member without that check (used to pause both followers). `PAUSED` is acknowledged
 after invoking only the CM's Aeron conductor; `RESUMED` follows a normal CM
 invoke. The control thread never reads or invokes a live CM. Java invocations
 are not preemptible; external phase deadlines supervise the whole subprocess.
 Driver timer/liveness/unblock are explicitly 10ms/10s/15s; linger is 100ms.
-After an accepted pause fault, only four source-verified ClusterEvent WARN
+After an accepted pause fault, only five source-verified ClusterEvent WARN
 message families are allowed: leader heartbeat timeout, inactive follower quorum,
+the exact `log recording stopped: eos=true` (followers after the old leader's
+service closed its log, `ConsensusModuleAgent.java:2072-2079`),
 quorum-position backtracking with numeric positions, and followerLogAwait join
-position advancement with numeric positions. Exact matching rejects appended
+position advancement with numeric positions. Only inside the service stopping
+phase, at most once per member each: the exact
+`WARN - Aeron client in service closed unexpectedly: serviceId=0` and a following
+`ClusterTerminationException` "unexpected termination" (design O1), the
+termination only after that WARN. This allowance is currently dormant: owners
+quiesce before the helpers stop, so neither event appears in the fixture; the O1
+consensus-module behaviour rests only on the Docker run. Exact matching rejects appended
 error detail. Unknown WARN, schema/replay/catchup/Archive/service-client errors,
 all ERROR/FATAL events, closed invokers and failed barriers fail qualification.
 
@@ -63,7 +73,10 @@ logs and settled JSON checkpoints can be removed after review.
 Deadlines: 20s startup/election/catchup, 5s owner acknowledgments and counter
 reclamation, a 5m outer cap (also bounded by the Go test deadline), and 5s
 cooperative cleanup before killing stalled subprocesses. The normal test path
-first stops and reaps all Go helpers, then stops and reaps Java, requiring each
+first enters the service stopping phase (`SERVICES_STOPPING`: every owner stops
+invoking its CM and acknowledges `QUIESCED`, so no CM runs, terminates or has its
+counters read after a helper's Aeron client closes), then stops and reaps all Go
+helpers (`RequestStop`, result `ErrStopRequested`), then stops and reaps Java, requiring each
 owner's OWNER_STOPPED acknowledgment. Every process has exactly one saved Wait
 result; nonzero exits, race/FAIL/panic logs and forced kills fail the parent even
 after resource assertions succeeded. Helpers accept only the dedicated stop

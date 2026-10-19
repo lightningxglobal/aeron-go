@@ -15,6 +15,7 @@ package cluster
 import (
 	"errors"
 	"fmt"
+	"math"
 	"sort"
 	"strconv"
 	"strings"
@@ -76,6 +77,8 @@ type clientSessionTestOps struct {
 
 type ClusteredServiceAgent struct {
 	aeronClient              *aeron.Aeron
+	aeronRuntime             serviceAeron
+	aeronReleased            bool
 	aeronCtx                 *aeron.Context
 	opts                     *Options
 	proxy                    *consensusModuleProxy
@@ -98,6 +101,7 @@ type ClusteredServiceAgent struct {
 	recoveryComplete         bool
 	activeLogJoined          bool
 	role                     Role
+	logEos                   interface{ EndOfStreamPosition() int64 }
 	service                  ClusteredService
 	sessions                 map[int64]ClientSession
 	newSnapshotSession       func(int64, int32, string, []byte, *ClusteredServiceAgent) (*containerClientSession, error)
@@ -106,6 +110,7 @@ type ClusteredServiceAgent struct {
 	snapshotTestOps          *snapshotTestOps
 	activeLogTestOps         *activeLogTestOps
 	clientSessionTestOps     *clientSessionTestOps
+	stop                     stopFlag
 }
 
 func NewClusteredServiceAgent(
@@ -162,6 +167,7 @@ func NewClusteredServiceAgent(
 
 	agent := &ClusteredServiceAgent{
 		aeronClient:         aeronClient,
+		aeronRuntime:        aeronClient,
 		opts:                options,
 		serviceAdapter:      serviceAdapter,
 		logAdapter:          logAdapter,
@@ -196,8 +202,12 @@ func NewClusteredServiceAgent(
 	return agent, nil
 }
 
-func (agent *ClusteredServiceAgent) StartAndRun() error {
-	defer agent.onClose()
+// StartAndRun runs the agent on the calling goroutine until it terminates. It
+// returns ErrStopRequested after RequestStop, ErrAeronClosed when the Aeron
+// client closed, *ClusterTermination when the cluster ended the service, or the
+// error that stopped it.
+func (agent *ClusteredServiceAgent) StartAndRun() (err error) {
+	defer func() { err = agent.finish(err, recover()) }()
 	if err := agent.OnStart(); err != nil {
 		return err
 	}
@@ -209,10 +219,6 @@ func (agent *ClusteredServiceAgent) StartAndRun() error {
 		agent.opts.IdleStrategy.Idle(workCount)
 	}
 	return nil
-}
-
-func (agent *ClusteredServiceAgent) onClose() {
-	agent.disconnectClientSessions()
 }
 
 func (agent *ClusteredServiceAgent) doDuty() (int, error) {
@@ -250,11 +256,17 @@ func (agent *ClusteredServiceAgent) awaitCommitPositionCounter() error {
 		id := agent.counters.FindCounter(commitPosCounterTypeId, func(keyBuffer *atomic.Buffer) bool {
 			return keyBuffer.GetInt32(0) == agent.opts.ClusterId
 		})
-		if id != counters.NullCounterId {
-			commitPos, err := counters.NewReadableCounter(agent.counters, id)
+		// The driver publishes RECORD_ALLOCATED before it sets the registration
+		// id; an id of 0 is not ready yet. Capturing it would make the first
+		// slow tick see a different id and report the counter reclaimed.
+		if registrationID := agent.counters.GetCounterRegistrationId(id); id != counters.NullCounterId && registrationID != 0 {
+			commitPos, err := counters.NewReadableRegisteredCounter(agent.counters, registrationID, id)
+			if err != nil {
+				return err
+			}
 			logger.Debugf("found commit position counter - id=%d value=%d", id, commitPos.Get())
 			agent.commitPosition = commitPos
-			return err
+			return nil
 		}
 		agent.Idle(0)
 	}
@@ -377,15 +389,17 @@ func (agent *ClusteredServiceAgent) closeReplaySubscription(subscription *aeron.
 func (agent *ClusteredServiceAgent) replaySnapshot(img aeron.Image) error {
 	loader := newSnapshotLoader(agent, img)
 	for !loader.isDone {
-		agent.opts.IdleStrategy.Idle(loader.poll())
+		agentIdler{agent}.Idle(loader.poll())
 	}
 	if loader.err != nil {
 		return loader.err
 	}
 	if util.SemanticVersionMajor(uint32(agent.opts.AppVersion)) != util.SemanticVersionMajor(uint32(loader.appVersion)) {
-		panic(fmt.Errorf("incompatible app version: %v snapshot=%v",
+		err := fmt.Errorf("incompatible app version: %v snapshot=%v",
 			util.SemanticVersionToString(uint32(agent.opts.AppVersion)),
-			util.SemanticVersionToString(uint32(loader.appVersion))))
+			util.SemanticVersionToString(uint32(loader.appVersion)))
+		logger.Errorf("%v", err)
+		throwFailure(err)
 	}
 	agent.timeUnit = loader.timeUnit
 	agent.service.OnStart(agent, img)
@@ -419,7 +433,7 @@ func (agent *ClusteredServiceAgent) forEachClientSession(visit func(ClientSessio
 }
 
 func (agent *ClusteredServiceAgent) checkForClockTick() bool {
-	nowMs := time.Now().UnixMilli()
+	nowMs := nowMs()
 	if agent.cachedTimeMs != nowMs {
 		agent.cachedTimeMs = nowMs
 		if nowMs > agent.markFileUpdateDeadlineMs {
@@ -440,7 +454,7 @@ func (agent *ClusteredServiceAgent) pollServiceAdapter() error {
 		if agent.logPosition > agent.terminationPosition {
 			logger.Errorf("service terminate: logPos=%d > terminationPos=%d", agent.logPosition, agent.terminationPosition)
 		}
-		agent.terminate()
+		agent.terminate(agent.logPosition == agent.terminationPosition)
 	}
 	return nil
 }
@@ -457,26 +471,51 @@ func (agent *ClusteredServiceAgent) processPendingActiveLog() error {
 	return nil
 }
 
-func (agent *ClusteredServiceAgent) terminate() {
+// terminate follows Java ClusteredServiceAgent.terminate: OnTerminate, a
+// bounded best-effort ack, then the termination unwinds to the agent boundary.
+func (agent *ClusteredServiceAgent) terminate(expected bool) {
 	agent.withdrawActiveLog(true)
 	agent.isServiceActive = false
-	agent.service.OnTerminate(agent)
+	agent.notifyTerminate()
 	agent.disconnectClientSessions()
-	agent.proxy.serviceAckRequest(
+	ackID := agent.getAndIncrementNextAckId()
+	for attempts := terminationAckAttempts; !agent.proxy.tryServiceAckRequest(
 		agent.logPosition,
 		agent.clusterTime,
-		agent.getAndIncrementNextAckId(),
+		ackID,
 		NullValue,
 		agent.opts.ServiceId,
-	)
+	); {
+		if attempts--; attempts == 0 {
+			break
+		}
+		agent.opts.IdleStrategy.Idle(0)
+	}
+	termination := &ClusterTermination{
+		Expected:            expected,
+		LogPosition:         agent.logPosition,
+		TerminationPosition: agent.terminationPosition,
+	}
 	agent.terminationPosition = NullPosition
+	throwTermination(terminationPosition, termination)
 }
 
-func (agent *ClusteredServiceAgent) DoWork() int {
-	work, err := agent.doWork()
-	if err != nil {
-		panic(err)
-	}
+const terminationAckAttempts = 5
+
+// DoWork runs one duty cycle for an external runner. A termination is converted
+// to its classified error and raised as the panic value, as DoWork has no error
+// result; the close actions have already run.
+func (agent *ClusteredServiceAgent) DoWork() (work int) {
+	var err error
+	defer func() {
+		if recovered := recover(); recovered != nil {
+			panic(agent.finish(nil, recovered))
+		}
+		if err != nil {
+			panic(agent.finish(err, nil))
+		}
+	}()
+	work, err = agent.doWork()
 	return work
 }
 
@@ -484,6 +523,8 @@ func (agent *ClusteredServiceAgent) doWork() (int, error) {
 	work := 0
 
 	if agent.checkForClockTick() {
+		agent.checkInterrupt()
+		agent.checkCommitPosition()
 		if err := agent.pollServiceAdapter(); err != nil {
 			return work, err
 		}
@@ -492,12 +533,35 @@ func (agent *ClusteredServiceAgent) doWork() (int, error) {
 	if agent.logAdapter.image != nil {
 		polled := agent.logAdapter.poll(agent.commitPosition.Get())
 		work += polled
-		if polled == 0 && agent.logAdapter.isDone() {
+		if polled == 0 && (agent.logAdapter.isDone() || agent.leaderLogEnded()) {
 			agent.closeLog()
 		}
 	}
 
 	return work, nil
+}
+
+// leaderLogEnded deliberately deviates from Java. A leader's service reads the
+// log through a spy capped at the commit position; once the consensus module
+// closes its log publication (stepping down), the driver keeps the publication
+// draining until every spy reaches the producer position, which a commit-capped
+// spy never does when there is an uncommitted tail. The end-of-stream position
+// set in the image metadata is the signal instead: after reading everything
+// committed, the log is closed and the agent becomes a follower. Only the
+// consensus module's own log publication ending sets that position, and replay
+// joins use the follower role, so this cannot fire in steady state or replay.
+func (agent *ClusteredServiceAgent) leaderLogEnded() bool {
+	if agent.role != Leader || agent.logEos == nil {
+		return false
+	}
+	if agent.logEos.EndOfStreamPosition() == math.MaxInt64 ||
+		agent.logAdapter.image.Position() < agent.commitPosition.Get() {
+		return false
+	}
+	if agent.activeLogTestOps != nil && agent.activeLogTestOps.leaderLogEnded != nil {
+		agent.activeLogTestOps.leaderLogEnded()
+	}
+	return true
 }
 
 func (agent *ClusteredServiceAgent) onJoinLog(
@@ -541,6 +605,8 @@ type activeLogTestOps struct {
 	addSubscription   func(string, int32) (*aeron.Subscription, error)
 	awaitImage        func(int32, *aeron.Subscription) aeron.Image
 	closeSubscription func(*aeron.Subscription) error
+	// leaderLogEnded observes each leaderLogEnded closure (tests only).
+	leaderLogEnded func()
 }
 
 func (agent *ClusteredServiceAgent) joinActiveLog(event *activeLogEvent) (err error) {
@@ -575,6 +641,7 @@ func (agent *ClusteredServiceAgent) joinActiveLog(event *activeLogEvent) (err er
 		return err
 	}
 	agent.logAdapter.image = img
+	agent.logEos, _ = img.(interface{ EndOfStreamPosition() int64 })
 	agent.logAdapter.maxLogPosition = event.maxLogPosition
 
 	agent.proxy.serviceAckRequest(
@@ -648,6 +715,7 @@ func (agent *ClusteredServiceAgent) closeLog() {
 	if err := agent.logAdapter.Close(); err != nil {
 		logger.Errorf("error closing log image: %v", err)
 	}
+	agent.logEos = nil
 	agent.setRole(Follower)
 }
 
@@ -669,7 +737,7 @@ func (agent *ClusteredServiceAgent) awaitImage(
 		if img := subscription.ImageBySessionID(sessionId); img != nil {
 			return img
 		}
-		agent.opts.IdleStrategy.Idle(0)
+		agentIdler{agent}.Idle(0)
 	}
 }
 
@@ -756,9 +824,11 @@ func (agent *ClusteredServiceAgent) onNewLeadershipTermEvent(
 	appVersion int32,
 ) {
 	if util.SemanticVersionMajor(uint32(agent.opts.AppVersion)) != util.SemanticVersionMajor(uint32(appVersion)) {
-		panic(fmt.Errorf("incompatible app version: %v log=%v",
+		err := fmt.Errorf("incompatible app version: %v log=%v",
 			util.SemanticVersionToString(uint32(agent.opts.AppVersion)),
-			util.SemanticVersionToString(uint32(appVersion))))
+			util.SemanticVersionToString(uint32(appVersion)))
+		logger.Errorf("%v", err)
+		throwFailure(err)
 	}
 	agent.sessionMsgHdrBuffer.PutInt64(SBEHeaderLength, leadershipTermId)
 	agent.recordLeadershipTerm(leadershipTermId)
@@ -814,7 +884,7 @@ func (agent *ClusteredServiceAgent) onMembershipChange(
 	agent.logPosition = logPos
 	agent.clusterTime = timestamp
 	if memberId == agent.memberId && changeType == codecs.ChangeType.QUIT {
-		agent.terminate()
+		agent.terminate(true)
 	}
 }
 
@@ -913,6 +983,7 @@ func (agent *ClusteredServiceAgent) writeSnapshot(pub *aeron.Publication, logPos
 	}
 
 	snapshotTaker := newSnapshotTaker(agent.opts, pub)
+	snapshotTaker.idleStrategy = agentIdler{agent}
 	if agent.snapshotTestOps != nil && agent.snapshotTestOps.offer != nil {
 		snapshotTaker.offerFunc = agent.snapshotTestOps.offer
 	}
@@ -1035,11 +1106,15 @@ func (agent *ClusteredServiceAgent) CloseClientSession(id int64) (bool, error) {
 	return false, nil
 }
 
+// Idle is the agent's checked idler, also returned by IdleStrategy: it idles,
+// keeps the mark file fresh, and terminates at a stop request or a closed
+// Aeron client.
 func (agent *ClusteredServiceAgent) Idle(workCount int) {
 	agent.opts.IdleStrategy.Idle(workCount)
 	if workCount <= 0 {
 		agent.checkForClockTick()
 	}
+	agent.checkInterrupt()
 }
 
 // BEGIN CLUSTER IMPLEMENTATION

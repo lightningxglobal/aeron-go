@@ -51,6 +51,7 @@ type haStatus struct {
 	Offer                 int64
 	Handle                *haHandle
 	Retired               []haHandle
+	LeaderLogEnds         int
 }
 type haService struct {
 	snapshotSessionService
@@ -119,6 +120,9 @@ func TestGoServiceHAHelper(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// Count leader-log closures on the duty thread; snapshots report it.
+	leaderLogEnds := 0
+	agent.activeLogTestOps = &activeLogTestOps{leaderLogEnded: func() { leaderLogEnds++ }}
 	publish("HELPER_CONSTRUCTED")
 	var snapshot atomic.Pointer[haStatus]
 	var stopping atomic.Bool
@@ -131,15 +135,12 @@ func TestGoServiceHAHelper(t *testing.T) {
 		if problem := clientError.Load(); problem != nil {
 			return 0, fmt.Errorf("Aeron service client: %s", *problem)
 		}
-		if stopping.Load() {
-			return 0, errHAServiceStop
-		}
 		if time.Now().Before(next) {
 			return 0, nil
 		}
 		next = time.Now().Add(20 * time.Millisecond)
 		st := &haStatus{Phase: "DUTY", Time: time.Now().UnixMilli(), Instance: instance, Client: agent.aeronClient.ClientID(), Progress: agent.ServiceProgress(), Session: -1,
-			OpenCount: service.sessionOpenCalls, CloseCount: service.closes, Barrier: service.barrier, Offer: service.offer}
+			OpenCount: service.sessionOpenCalls, CloseCount: service.closes, Barrier: service.barrier, Offer: service.offer, LeaderLogEnds: leaderLogEnds}
 		for _, clientSession := range agent.sessions {
 			session := clientSession.(*containerClientSession)
 			st.Session = session.Id()
@@ -172,6 +173,7 @@ func TestGoServiceHAHelper(t *testing.T) {
 			}
 			if _, err := os.Stat(filepath.Join(root, "stop-services")); err == nil {
 				stopping.Store(true)
+				agent.RequestStop()
 				return
 			}
 		}
@@ -181,10 +183,10 @@ func TestGoServiceHAHelper(t *testing.T) {
 	}
 }
 
-var errHAServiceStop = errors.New("fixture cooperative stop")
-
+// haServiceExitError accepts only the agent's own stop result, and only after
+// the fixture requested the stop.
 func haServiceExitError(err error, stopping bool) error {
-	if stopping && err == errHAServiceStop {
+	if stopping && err == ErrStopRequested {
 		return nil
 	}
 	return err
@@ -195,10 +197,10 @@ func TestGoServiceHAStopPreservesUnexpectedError(t *testing.T) {
 	if got := haServiceExitError(want, true); got != want {
 		t.Fatalf("stopping swallowed real service error: got %v", got)
 	}
-	if got := haServiceExitError(errHAServiceStop, true); got != nil {
+	if got := haServiceExitError(ErrStopRequested, true); got != nil {
 		t.Fatalf("explicit cooperative stop: %v", got)
 	}
-	if got := haServiceExitError(errHAServiceStop, false); got != errHAServiceStop {
+	if got := haServiceExitError(ErrStopRequested, false); got != ErrStopRequested {
 		t.Fatal("accepted stop without a request")
 	}
 }

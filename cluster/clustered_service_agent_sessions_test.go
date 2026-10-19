@@ -157,8 +157,8 @@ func TestClusteredServiceAgentSessionPublicationsDisconnectOnClose(t *testing.T)
 	agent.sessions[7] = &containerClientSession{id: 7, agent: agent, response: &aeron.Publication{}}
 	agent.sessions[41] = &containerClientSession{id: 41, agent: agent, response: &aeron.Publication{}}
 
-	agent.onClose()
-	agent.onClose()
+	agent.onClose(terminationFailure)
+	agent.onClose(terminationFailure)
 	if closes != 2 {
 		t.Fatalf("publication closes = %d, want 2", closes)
 	}

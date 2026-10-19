@@ -6,6 +6,7 @@ import (
 
 	"github.com/lirm/aeron-go/aeron"
 	"github.com/lirm/aeron-go/aeron/atomic"
+	"github.com/lirm/aeron-go/aeron/idlestrategy"
 	"github.com/lirm/aeron-go/cluster/codecs"
 )
 
@@ -16,6 +17,8 @@ type snapshotTaker struct {
 	options     *Options
 	publication *aeron.Publication
 	offerFunc   func([]byte) int64
+	// idleStrategy is the agent's checked idler; nil uses options.IdleStrategy.
+	idleStrategy idlestrategy.Idler
 }
 
 func newSnapshotTaker(
@@ -100,7 +103,11 @@ func (st *snapshotTaker) offer(bytes []byte) int64 {
 		switch ret {
 		// Retry on these
 		case aeron.NotConnected, aeron.BackPressured, aeron.AdminAction:
-			st.options.IdleStrategy.Idle(0)
+			if st.idleStrategy != nil {
+				st.idleStrategy.Idle(0)
+			} else {
+				st.options.IdleStrategy.Idle(0)
+			}
 		// Fail or succeed on other values
 		default:
 			return ret
