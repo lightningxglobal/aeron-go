@@ -3,6 +3,7 @@ package archive
 import (
 	"bytes"
 	"io"
+	"os"
 	"reflect"
 	"testing"
 	"time"
@@ -16,7 +17,44 @@ import (
 	"github.com/lirm/aeron-go/archive/codecs"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
+	"github.com/stretchr/testify/require"
 )
+
+type archivePing struct{ controlSessionID int64 }
+
+func (p archivePing) SbeBlockLength() uint16 { return 8 }
+func (p archivePing) SbeTemplateId() uint16  { return 106 }
+func (p archivePing) SbeSchemaId() uint16    { return 101 }
+func (p archivePing) SbeSchemaVersion() uint16 {
+	return 13
+}
+func (p archivePing) Encode(m *codecs.SbeGoMarshaller, w io.Writer, _ bool) error {
+	return m.WriteInt64(w, p.controlSessionID)
+}
+
+func TestControlFragmentHandlerIgnoresArchivePing(t *testing.T) {
+	assert.EqualValues(t, 106, codecIds.ping)
+	control, _ := newTestControl(t)
+	context := &PollContext{control: control, correlationID: 7}
+	buffer := encode(t, archivePing{controlSessionID: control.archive.SessionID})
+	read, write, err := os.Pipe()
+	require.NoError(t, err)
+	original := os.Stdout
+	os.Stdout = write
+	t.Cleanup(func() {
+		os.Stdout = original
+		_ = write.Close()
+		_ = read.Close()
+	})
+	action := controlFragmentHandler(context, buffer, 0, buffer.Capacity(), newTestHeader())
+	require.NoError(t, write.Close())
+	os.Stdout = original
+	output, err := io.ReadAll(read)
+	require.NoError(t, err)
+	assert.Empty(t, output)
+	assert.Equal(t, term.ControlledPollActionContinue, action)
+	assert.False(t, control.Results.IsPollComplete)
+}
 
 func TestControl_PollForResponse(t *testing.T) {
 	t.Run("times out when nothing to poll", func(t *testing.T) {

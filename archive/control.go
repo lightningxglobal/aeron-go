@@ -93,6 +93,7 @@ type CodecIds struct {
 	recordingStarted                uint16
 	recordingProgress               uint16
 	recordingStopped                uint16
+	ping                            uint16
 }
 
 var codecIds CodecIds
@@ -106,6 +107,7 @@ func init() {
 	var recordingStarted = new(codecs.RecordingStarted)
 	var recordingProgress = new(codecs.RecordingProgress)
 	var recordingStopped = new(codecs.RecordingStopped)
+	var ping codecs.Ping
 
 	codecIds.controlResponse = controlResponse.SbeTemplateId()
 	codecIds.challenge = challenge.SbeTemplateId()
@@ -115,6 +117,7 @@ func init() {
 	codecIds.recordingStarted = recordingStarted.SbeTemplateId()
 	codecIds.recordingProgress = recordingProgress.SbeTemplateId()
 	codecIds.recordingStopped = recordingStopped.SbeTemplateId()
+	codecIds.ping = ping.SbeTemplateId()
 }
 
 func controlFragmentHandler(context interface{}, buffer *atomic.Buffer, offset int32, length int32, header *logbuffer.Header) (action term.ControlledPollAction) {
@@ -205,6 +208,11 @@ func controlFragmentHandler(context interface{}, buffer *atomic.Buffer, offset i
 		logger.Debugf("controlFragmentHandler: ignoring RecordingDescriptor type %d", hdr.TemplateId)
 	case codecIds.recordingSubscriptionDescriptor:
 		logger.Debugf("controlFragmentHandler: ignoring RecordingSubscriptionDescriptor type %d", hdr.TemplateId)
+	case codecIds.ping:
+		var ping codecs.Ping
+		if err := ping.Decode(marshaller, buf, hdr.Version, hdr.BlockLength, pollContext.control.archive.Options.RangeChecking); err != nil && pollContext.control.archive.Listeners.ErrorListener != nil {
+			pollContext.control.archive.Listeners.ErrorListener(fmt.Errorf("ControlFragmentHandler failed to decode ping: %w", err))
+		}
 
 	default:
 		// This can happen when testing/adding new functionality
