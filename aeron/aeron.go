@@ -19,7 +19,6 @@ import (
 	"errors"
 	"github.com/lirm/aeron-go/aeron/atomic"
 	"sync"
-	"time"
 
 	"github.com/lirm/aeron-go/aeron/broadcast"
 	"github.com/lirm/aeron-go/aeron/counters"
@@ -99,9 +98,7 @@ func Connect(ctx *Context) (*Aeron, error) {
 
 	aeron.toClientsCopyReceiver = broadcast.NewCopyReceiver(aeron.toClientsBroadcastReceiver)
 
-	clientLivenessTo := time.Duration(aeron.counters.ClientLivenessTo.Get())
-
-	aeron.conductor.Init(&aeron.driverProxy, aeron.toClientsCopyReceiver, clientLivenessTo, ctx.mediaDriverTo,
+	aeron.conductor.Init(&aeron.driverProxy, aeron.toClientsCopyReceiver, ctx.interServiceTo, ctx.mediaDriverTo,
 		ctx.publicationConnectionTo, ctx.resourceLingerTo, aeron.counters)
 
 	aeron.conductor.onAvailableImageHandler = ctx.availableImageHandler
