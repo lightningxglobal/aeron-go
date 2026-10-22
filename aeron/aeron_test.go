@@ -41,9 +41,9 @@ func TestConnectReturnsThreadStartHookErrorAndReleasesCnc(t *testing.T) {
 
 func TestConnectUsesContextInterServiceTimeout(t *testing.T) {
 	for _, tc := range []struct {
-		name string
+		name    string
 		context func(string) *Context
-		want time.Duration
+		want    time.Duration
 	}{
 		{name: "default", context: func(dir string) *Context { return NewContext().AeronDir(dir) }, want: 10 * time.Second},
 		{name: "scoped", context: func(dir string) *Context { return NewContext().AeronDir(dir).InterServiceTimeout(30 * time.Second) }, want: 30 * time.Second},
