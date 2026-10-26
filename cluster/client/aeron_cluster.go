@@ -25,6 +25,7 @@ import (
 	"github.com/lirm/aeron-go/aeron"
 	"github.com/lirm/aeron-go/aeron/atomic"
 	"github.com/lirm/aeron-go/aeron/logbuffer"
+	"github.com/lirm/aeron-go/aeron/logbuffer/term"
 	"github.com/lirm/aeron-go/aeron/logging"
 	"github.com/lirm/aeron-go/aeron/util"
 	"github.com/lirm/aeron-go/cluster"
@@ -51,6 +52,7 @@ type AeronCluster struct {
 	leaderMemberId          int32
 	memberByIdMap           map[int32]*memberIngress
 	fragmentAssembler       *aeron.FragmentAssembler
+	egressFragmentHandler   term.FragmentHandler // fragmentAssembler.OnFragment bound once: a method value made per Poll allocates
 	egressListener          EgressListener
 	sessionMsgHdrBuffer     *atomic.Buffer
 	keepAliveBuffer         *atomic.Buffer
@@ -176,6 +178,7 @@ func newAeronClusterState(options *Options, egressListener EgressListener) *Aero
 		keepAliveBuffer:     codecs.MakeClusterMessageBuffer(cluster.SessionKeepAliveTemplateId, 16),
 	}
 	client.fragmentAssembler = aeron.NewFragmentAssembler(client.onFragment, 0)
+	client.egressFragmentHandler = client.fragmentAssembler.OnFragment
 	return client
 }
 
@@ -622,7 +625,7 @@ func (ac *AeronCluster) encodeConnectRequest(correlationID int64, responseChanne
 func (ac *AeronCluster) pollEgress(fragmentLimit int) int {
 	work := 0
 	if ac.egressSub != nil {
-		work = ac.egressSub.Poll(ac.fragmentAssembler.OnFragment, fragmentLimit)
+		work = ac.egressSub.Poll(ac.egressFragmentHandler, fragmentLimit)
 		if ac.isEgressImageClosed() &&
 			(ac.state == clientConnected || ac.state == clientAwaitNewLeaderConnection) {
 			ac.onDisconnected()
