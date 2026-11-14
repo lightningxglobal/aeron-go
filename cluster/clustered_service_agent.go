@@ -1223,11 +1223,12 @@ func (agent *ClusteredServiceAgent) CancelTimer(correlationId int64) bool {
 	return agent.proxy.cancelTimer(correlationId)
 }
 
+// Offer sends a service message to the consensus module on every role, as the Java
+// ClusteredServiceAgent does. Followers must send too: the consensus module numbers
+// service messages per service and drops those already in the log, so skipping the
+// send on a follower leaves its counter behind and the new leader would drop its
+// first offers after an election.
 func (agent *ClusteredServiceAgent) Offer(buffer *atomic.Buffer, offset, length int32) int64 {
-	if agent.role != Leader {
-		return ClientSessionMockedOffer
-	}
-
 	hdrBuf := agent.sessionMsgHdrBuffer
 	hdrBuf.PutInt64(SBEHeaderLength+8, -int64(agent.opts.ServiceId))
 	hdrBuf.PutInt64(SBEHeaderLength+16, agent.clusterTime)

@@ -25,6 +25,8 @@ type consensusModuleProxy struct {
 	closeOffer func(*atomic.Buffer, int32, int32) int64
 	// Optional test override for single-buffer offers (requests and acks).
 	testOffer func(*atomic.Buffer, int32, int32) int64
+	// Optional test override for two-buffer (header + payload) offers.
+	testOffer2 func(*atomic.Buffer, int32, int32, *atomic.Buffer, int32, int32) int64
 }
 
 func newConsensusModuleProxy(
@@ -178,7 +180,11 @@ func (proxy *consensusModuleProxy) Offer2(
 ) int64 {
 	var result int64
 	for i := 0; i < 3; i++ {
-		result = proxy.publication.Offer2(bufferOne, offsetOne, lengthOne, bufferTwo, offsetTwo, lengthTwo, nil)
+		if proxy.testOffer2 != nil {
+			result = proxy.testOffer2(bufferOne, offsetOne, lengthOne, bufferTwo, offsetTwo, lengthTwo)
+		} else {
+			result = proxy.publication.Offer2(bufferOne, offsetOne, lengthOne, bufferTwo, offsetTwo, lengthTwo, nil)
+		}
 		if result >= 0 {
 			break
 		} else if result == aeron.NotConnected || result == aeron.PublicationClosed || result == aeron.MaxPositionExceeded {
