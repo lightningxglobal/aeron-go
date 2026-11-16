@@ -127,7 +127,30 @@ const (
 var protocolSemanticVersion = util.SemanticVersionCompose(
 	protocolMajorVersion, protocolMinorVersion, protocolPatchVersion)
 
+// constructionSteps are the resource steps of NewAeronCluster. Tests replace
+// them to fail one step on demand; production always uses realConstructionSteps.
+type constructionSteps struct {
+	connect         func(*aeron.Context) (*aeron.Aeron, error)
+	addSubscription func(*aeron.Aeron, string, int32) (*aeron.Subscription, error)
+	closeAeron      func(*aeron.Aeron) error
+}
+
+var realConstructionSteps = constructionSteps{
+	connect:         aeron.Connect,
+	addSubscription: (*aeron.Aeron).AddSubscription,
+	closeAeron:      (*aeron.Aeron).Close,
+}
+
 func NewAeronCluster(
+	aeronCtx *aeron.Context,
+	options *Options,
+	egressListener EgressListener,
+) (*AeronCluster, error) {
+	return newAeronCluster(realConstructionSteps, aeronCtx, options, egressListener)
+}
+
+func newAeronCluster(
+	steps constructionSteps,
 	aeronCtx *aeron.Context,
 	options *Options,
 	egressListener EgressListener,
@@ -143,13 +166,18 @@ func NewAeronCluster(
 		return nil, fmt.Errorf("IngressEndpoints must be empty when using IPC ingress")
 	}
 
-	aeronClient, err := aeron.Connect(aeronCtx)
+	aeronClient, err := steps.connect(aeronCtx)
 	if err != nil {
 		return nil, err
 	}
 
-	egressSub, err := aeronClient.AddSubscription(options.EgressChannel, options.EgressStreamId)
+	egressSub, err := steps.addSubscription(aeronClient, options.EgressChannel, options.EgressStreamId)
 	if err != nil {
+		// Nothing else owns the client yet: close it here, or its conductor
+		// goroutine and CnC mapping outlive this failed construction.
+		if closeErr := steps.closeAeron(aeronClient); closeErr != nil {
+			return nil, errors.Join(err, closeErr)
+		}
 		return nil, err
 	}
 

@@ -70,6 +70,9 @@ type Aeron struct {
 
 	toClientsBroadcastReceiver *broadcast.Receiver
 	toClientsCopyReceiver      *broadcast.CopyReceiver
+
+	// closeCncFile is a test seam; nil closes cncFile.
+	closeCncFile func() error
 }
 
 var logger = logging.MustGetLogger("aeron")
@@ -93,6 +96,10 @@ func Connect(ctx *Context) (*Aeron, error) {
 
 	aeron.toClientsBroadcastReceiver, err = broadcast.NewReceiver(aeron.counters.ToClientsBuf.Get())
 	if err != nil {
+		// The conductor has not started yet; the CnC mapping is all there is to release.
+		if closeErr := aeron.cncFile.Close(); closeErr != nil {
+			return nil, errors.Join(err, closeErr)
+		}
 		return nil, err
 	}
 
@@ -131,18 +138,23 @@ func Connect(ctx *Context) (*Aeron, error) {
 
 // Close will terminate client conductor and remove all publications and subscriptions from the media driver
 // Do not call Close synchronously from a conductor handler; close after the handler returns.
+// The returned error joins the conductor's close error and the CnC close error.
 func (aeron *Aeron) Close() error {
-	err := aeron.conductor.Close()
-	if nil != err {
-		aeron.context.errorHandler(err)
+	conductorErr := aeron.conductor.Close()
+	if nil != conductorErr {
+		aeron.context.errorHandler(conductorErr)
 	}
 
-	err = aeron.cncFile.Close()
-	if nil != err {
-		aeron.context.errorHandler(err)
+	closeCncFile := aeron.closeCncFile
+	if closeCncFile == nil {
+		closeCncFile = aeron.cncFile.Close
+	}
+	cncErr := closeCncFile()
+	if nil != cncErr {
+		aeron.context.errorHandler(cncErr)
 	}
 
-	return err
+	return errors.Join(conductorErr, cncErr)
 }
 
 // AddSubscription will add a new subscription to the driver and wait until it is ready.

@@ -112,3 +112,93 @@ func TestConnectThreadStartHookPanicReturnsWithoutBlocking(t *testing.T) {
 		t.Fatal("Connect blocked after conductor thread-start hook panic")
 	}
 }
+
+func TestCloseReportsConductorAndCncErrors(t *testing.T) {
+	conductorErr := errors.New("conductor release unconfirmed")
+	cncErr := errors.New("cnc unmap failed")
+	for _, tc := range []struct {
+		name         string
+		conductorErr error
+		cncErr       error
+	}{
+		{name: "both fail", conductorErr: conductorErr, cncErr: cncErr},
+		{name: "only conductor fails", conductorErr: conductorErr},
+		{name: "only cnc fails", cncErr: cncErr},
+		{name: "neither fails"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var handled []error
+			client := new(Aeron)
+			client.context = NewContext().ErrorHandler(func(err error) { handled = append(handled, err) })
+			meta := counters.InitAndWrapMetaData(atomic.MakeBuffer(make([]byte, 256*1024)), 0, 0, 0, 24*1024, 24*1024, 0)
+			proxy := new(MockDriverProxy)
+			proxy.On("ClientClose").Return(nil).Once()
+			client.conductor.Init(proxy, nil, time.Hour, time.Hour, time.Hour, time.Hour, meta)
+			client.conductor.errorHandler = func(error) {}
+			if tc.conductorErr != nil {
+				// A release that panicked earlier is how the conductor reports a failed close.
+				failing := tc.conductorErr
+				client.conductor.lingeringResources = []lingerResourse{{0, &closeTestImage{onClose: func() { panic(failing) }}}}
+				client.conductor.resourceLingerTimeoutNs = 0
+				func() {
+					defer func() { _ = recover() }()
+					client.conductor.onCheckManagedResources(1)
+				}()
+			}
+			cncCloses := 0
+			client.closeCncFile = func() error { cncCloses++; return tc.cncErr }
+
+			err := client.Close()
+			if cncCloses != 1 {
+				t.Fatalf("CnC closes = %d, want 1", cncCloses)
+			}
+			// The conductor formats the panic value into its own error, so match it by text.
+			if tc.conductorErr != nil && (err == nil || !strings.Contains(err.Error(), tc.conductorErr.Error())) {
+				t.Errorf("Close() = %v, want it to report %v", err, tc.conductorErr)
+			}
+			if tc.cncErr != nil && !errors.Is(err, tc.cncErr) {
+				t.Errorf("Close() = %v, want it to report %v", err, tc.cncErr)
+			}
+			if tc.conductorErr == nil && tc.cncErr == nil && err != nil {
+				t.Errorf("Close() = %v, want nil", err)
+			}
+			wantHandled := 0
+			for _, want := range []error{tc.conductorErr, tc.cncErr} {
+				if want != nil {
+					wantHandled++
+				}
+			}
+			if len(handled) != wantHandled {
+				t.Errorf("error handler saw %v, want %d errors", handled, wantHandled)
+			}
+		})
+	}
+}
+
+// This pins only the error identity. That the mapping is released is measured in
+// cluster/client's TestRealDriverFailedConstructionReleasesResources (tag aeron):
+// a mapping cannot be counted cheaply from inside the process.
+func TestConnectReturnsBroadcastReceiverErrorUnwrapped(t *testing.T) {
+	dir := t.TempDir()
+	cncName := filepath.Join(dir, counters.CncFile)
+	mapped, err := memmap.NewFile(cncName, 0, 64*1024)
+	if err != nil {
+		t.Fatalf("create CnC: %v", err)
+	}
+	// A to-clients buffer whose capacity is not a power of two is refused by the receiver.
+	counters.InitAndWrapMetaData(
+		atomic.MakeBuffer(mapped.GetMemoryPtr(), mapped.GetMemorySize()),
+		0, 1024+12*64, 1000+2*64, 1024, 1024, 0,
+	)
+	if err := mapped.Close(); err != nil {
+		t.Fatalf("close CnC setup map: %v", err)
+	}
+
+	client, err := Connect(NewContext().AeronDir(dir))
+	if client != nil || err == nil {
+		t.Fatalf("Connect = (%v, %v), want (nil, receiver capacity error)", client, err)
+	}
+	if _, joined := err.(interface{ Unwrap() []error }); joined {
+		t.Fatalf("Connect error %v is joined although releasing the CnC mapping succeeded", err)
+	}
+}

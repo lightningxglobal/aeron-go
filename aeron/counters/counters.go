@@ -146,7 +146,12 @@ func MapFile(filename string) (*MetaDataFlyweight, *memmap.File, error) {
 	logger.Debugf("Mapped %s for ver %d", filename, cncVer)
 
 	if CurrentCncVersion != cncVer {
-		return nil, nil, errors.New(fmt.Sprintf("aeron cnc file version not understood: version=%d", cncVer))
+		err = errors.New(fmt.Sprintf("aeron cnc file version not understood: version=%d", cncVer))
+		// The caller gets no mapping back, so it must be released here.
+		if closeErr := cncMap.Close(); closeErr != nil {
+			return nil, nil, errors.Join(err, closeErr)
+		}
+		return nil, nil, err
 	}
 
 	return &meta, cncMap, nil
