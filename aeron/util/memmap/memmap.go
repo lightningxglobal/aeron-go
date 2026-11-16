@@ -26,16 +26,18 @@ import (
 	"github.com/lirm/aeron-go/aeron/logging"
 )
 
-// File is the wrapper around memory mapped file
+// File owns one memory mapping and must not be copied after first use.
+// Callers must stop all users of the mapped memory before closing it.
 type File struct {
-	mmap unsafe.Pointer
-	size int
+	closeMu sync.Mutex
+	mmap    unsafe.Pointer
+	size    int
 }
 
 var logger = logging.MustGetLogger("memmap")
 
-// We keep this map so that we can get back the original handle from the memory address.
-// map[unsafe.Pointer]mapper.MMap
+// Each exact File owner retains its mapping until a successful Unmap.
+// Virtual addresses can be reused after release; they are not ownership keys.
 var memories = sync.Map{}
 
 // GetFileSize is a helper function to retrieve file size
@@ -147,11 +149,21 @@ func (mmap *File) GetMemorySize() int {
 	return mmap.size
 }
 
-// Close attempts to unmap the mapped memory region
+// Close serializes unmapping of this File. Successful Close is idempotent;
+// a failed unmap retains the mapping for an explicit retry.
 func (mmap *File) Close() (err error) {
-	mm, _ := memories.Load(mmap.mmap)
+	mmap.closeMu.Lock()
+	defer mmap.closeMu.Unlock()
+	mm, ok := memories.Load(mmap)
+	if !ok {
+		return nil
+	}
 	tomap := mm.(mapper.MMap)
-	return tomap.Unmap()
+	if err := tomap.Unmap(); err != nil {
+		return err
+	}
+	memories.Delete(mmap)
+	return nil
 }
 
 func doMap(f *os.File, offset int64, length int) (*File, error) {
@@ -165,7 +177,7 @@ func doMap(f *os.File, offset int64, length int) (*File, error) {
 	mmap.mmap = unsafe.Pointer(&mm[0])
 	mmap.size = length
 
-	memories.Store(mmap.mmap, mm)
+	memories.Store(mmap, mm)
 
 	return mmap, err
 }

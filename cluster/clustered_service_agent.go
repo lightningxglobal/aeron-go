@@ -113,11 +113,68 @@ type ClusteredServiceAgent struct {
 	stop                     stopFlag
 }
 
-func NewClusteredServiceAgent(
+// ServiceConstructionCleanupError retains a client whose failed constructor
+// could not finish cleanup. Retrieve it with errors.As and call Close explicitly
+// after the conductor can stop. Unconfirmed child releases remain quarantined.
+type ServiceConstructionCleanupError struct {
+	cause  error
+	client *aeron.Aeron
+}
+
+func (err *ServiceConstructionCleanupError) Error() string { return err.cause.Error() }
+func (err *ServiceConstructionCleanupError) Unwrap() error { return err.cause }
+
+// Close retries cleanup of the exact client retained by the failed constructor.
+// It is safe to call concurrently and after an earlier successful retry.
+func (err *ServiceConstructionCleanupError) Close() error { return err.client.Close() }
+
+func closeServiceConstructionResource(closeResource func() error) (err error) {
+	defer func() {
+		if value := recover(); value != nil {
+			if cause, ok := value.(error); ok {
+				err = fmt.Errorf("service construction cleanup panicked: %w", cause)
+			} else {
+				err = fmt.Errorf("service construction cleanup panicked: %v", value)
+			}
+		}
+	}()
+	return closeResource()
+}
+
+// serviceConstructionSteps isolates the constructor's exact resource operations.
+// Production uses realServiceConstructionSteps; tests wrap individual boundaries.
+type serviceConstructionSteps struct {
+	connect         func(*aeron.Context) (*aeron.Aeron, error)
+	addPublication  func(*aeron.Aeron, string, int32) (*aeron.Publication, error)
+	addSubscription func(*aeron.Aeron, string, int32) (*aeron.Subscription, error)
+	counterReader   func(*aeron.Aeron) *counters.Reader
+	newMarkFile     func(string) (*ClusterMarkFile, error)
+	closeAeron      func(*aeron.Aeron) error
+	closeMarkFile   func(*ClusterMarkFile) error
+	signalReady     func(*ClusterMarkFile)
+}
+
+var realServiceConstructionSteps = serviceConstructionSteps{
+	connect:         aeron.Connect,
+	addPublication:  (*aeron.Aeron).AddPublication,
+	addSubscription: (*aeron.Aeron).AddSubscription,
+	counterReader:   (*aeron.Aeron).CounterReader,
+	newMarkFile:     NewClusterMarkFile,
+	closeAeron:      (*aeron.Aeron).Close,
+	closeMarkFile:   func(mark *ClusterMarkFile) error { return mark.file.Close() },
+	signalReady:     (*ClusterMarkFile).SignalReady,
+}
+
+func NewClusteredServiceAgent(aeronCtx *aeron.Context, options *Options, service ClusteredService) (*ClusteredServiceAgent, error) {
+	return newClusteredServiceAgent(realServiceConstructionSteps, aeronCtx, options, service)
+}
+
+func newClusteredServiceAgent(
+	steps serviceConstructionSteps,
 	aeronCtx *aeron.Context,
 	options *Options,
 	service ClusteredService,
-) (*ClusteredServiceAgent, error) {
+) (agent *ClusteredServiceAgent, err error) {
 	if !strings.HasPrefix(options.ArchiveOptions.RequestChannel, "aeron:ipc") {
 		return nil, fmt.Errorf("archive request channel must be IPC: %s", options.ArchiveOptions.RequestChannel)
 	}
@@ -130,18 +187,47 @@ func NewClusteredServiceAgent(
 
 	logging.SetLevel(options.Loglevel, "cluster")
 
-	aeronClient, err := aeron.Connect(aeronCtx)
+	aeronClient, err := steps.connect(aeronCtx)
 	if err != nil {
 		return nil, err
 	}
+	var cmf *ClusterMarkFile
+	transferred := false
+	defer func() {
+		if transferred {
+			return
+		}
+		value := recover()
+		var markErr error
+		if cmf != nil {
+			markErr = closeServiceConstructionResource(func() error { return steps.closeMarkFile(cmf) })
+		}
+		clientErr := closeServiceConstructionResource(func() error { return steps.closeAeron(aeronClient) })
+		cleanupErr := errors.Join(markErr, clientErr)
+		if value != nil {
+			if cleanupErr != nil {
+				// Diagnostics must never replace the original construction panic.
+				func() {
+					defer func() { _ = recover() }()
+					logger.Errorf("service construction cleanup failed: %v", cleanupErr)
+				}()
+			}
+			panic(value)
+		}
+		if clientErr != nil {
+			err = &ServiceConstructionCleanupError{cause: errors.Join(err, cleanupErr), client: aeronClient}
+		} else if markErr != nil {
+			err = errors.Join(err, markErr)
+		}
+	}()
 
-	pub, err := aeronClient.AddPublication(options.ControlChannel, options.ConsensusModuleStreamId)
+	pub, err := steps.addPublication(aeronClient, options.ControlChannel, options.ConsensusModuleStreamId)
 	if err != nil {
 		return nil, err
 	}
 	proxy := newConsensusModuleProxy(options, pub)
 
-	sub, err := aeronClient.AddSubscription(options.ControlChannel, options.ServiceStreamId)
+	sub, err := steps.addSubscription(aeronClient, options.ControlChannel, options.ServiceStreamId)
 	if err != nil {
 		return nil, err
 	}
@@ -154,18 +240,14 @@ func NewClusteredServiceAgent(
 		options:    options,
 	}
 
-	counterFile, _, _ := counters.MapFile(aeronCtx.CncFileName())
-	countersReader := counters.NewReader(
-		counterFile.ValuesBuf.Get(),
-		counterFile.MetaDataBuf.Get(),
-	)
+	countersReader := steps.counterReader(aeronClient)
 
-	cmf, err := NewClusterMarkFile(options.ClusterDir + "/cluster-mark-service-" + strconv.Itoa(int(options.ServiceId)) + ".dat")
+	cmf, err = steps.newMarkFile(options.ClusterDir + "/cluster-mark-service-" + strconv.Itoa(int(options.ServiceId)) + ".dat")
 	if err != nil {
 		return nil, err
 	}
 
-	agent := &ClusteredServiceAgent{
+	agent = &ClusteredServiceAgent{
 		aeronClient:         aeronClient,
 		aeronRuntime:        aeronClient,
 		opts:                options,
@@ -197,8 +279,9 @@ func NewClusteredServiceAgent(
 	cmf.flyweight.ClusterId.Set(options.ClusterId)
 
 	cmf.UpdateActivityTimestamp(time.Now().UnixMilli())
-	cmf.SignalReady()
+	steps.signalReady(cmf)
 
+	transferred = true
 	return agent, nil
 }
 

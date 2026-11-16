@@ -16,6 +16,7 @@ package memmap
 
 import (
 	"fmt"
+	"path/filepath"
 	"testing"
 
 	"github.com/lirm/aeron-go/aeron/atomic"
@@ -27,8 +28,15 @@ const (
 
 func TestMmapBasics(t *testing.T) {
 	t.Log("Beginning test")
-	mmap, err := NewFile(MMAP, 0, 8000)
-	defer mmap.Close()
+	mmap, err := NewFile(filepath.Join(t.TempDir(), MMAP), 0, 8000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := mmap.Close(); err != nil {
+			t.Error(err)
+		}
+	})
 	// t.Logf("mmap: %v, len:%d, err:%v", mmap.GetMemoryPtr(), mmap.GetMemorySize(), err)
 	fmt.Printf("mmap: %v, len:%d, err:%v\n", mmap.GetMemoryPtr(), mmap.GetMemorySize(), err)
 

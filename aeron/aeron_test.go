@@ -113,7 +113,7 @@ func TestConnectThreadStartHookPanicReturnsWithoutBlocking(t *testing.T) {
 	}
 }
 
-func TestCloseReportsConductorAndCncErrors(t *testing.T) {
+func TestCloseReportsEligibleResourceErrors(t *testing.T) {
 	conductorErr := errors.New("conductor release unconfirmed")
 	cncErr := errors.New("cnc unmap failed")
 	for _, tc := range []struct {
@@ -149,21 +149,29 @@ func TestCloseReportsConductorAndCncErrors(t *testing.T) {
 			client.closeCncFile = func() error { cncCloses++; return tc.cncErr }
 
 			err := client.Close()
-			if cncCloses != 1 {
-				t.Fatalf("CnC closes = %d, want 1", cncCloses)
+			wantCncCloses := 1
+			if tc.conductorErr != nil {
+				wantCncCloses = 0
+			}
+			if cncCloses != wantCncCloses {
+				t.Fatalf("CnC closes = %d, want %d", cncCloses, wantCncCloses)
 			}
 			// The conductor formats the panic value into its own error, so match it by text.
 			if tc.conductorErr != nil && (err == nil || !strings.Contains(err.Error(), tc.conductorErr.Error())) {
 				t.Errorf("Close() = %v, want it to report %v", err, tc.conductorErr)
 			}
-			if tc.cncErr != nil && !errors.Is(err, tc.cncErr) {
+			if tc.conductorErr == nil && tc.cncErr != nil && !errors.Is(err, tc.cncErr) {
 				t.Errorf("Close() = %v, want it to report %v", err, tc.cncErr)
 			}
 			if tc.conductorErr == nil && tc.cncErr == nil && err != nil {
 				t.Errorf("Close() = %v, want nil", err)
 			}
 			wantHandled := 0
-			for _, want := range []error{tc.conductorErr, tc.cncErr} {
+			eligibleCncErr := tc.cncErr
+			if tc.conductorErr != nil {
+				eligibleCncErr = nil
+			}
+			for _, want := range []error{tc.conductorErr, eligibleCncErr} {
 				if want != nil {
 					wantHandled++
 				}

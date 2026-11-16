@@ -59,11 +59,14 @@ type UnavailableCounterHandler interface {
 
 // Aeron is the primary interface to the media driver for managing subscriptions and publications
 type Aeron struct {
-	context            *Context
-	conductor          ClientConductor
-	awaitingLock       sync.Mutex
-	toDriverRingBuffer rb.ManyToOne
-	driverProxy        driver.Proxy
+	closeMu              sync.Mutex
+	cncReleased          bool
+	notifyingCloseErrors bool
+	context              *Context
+	conductor            ClientConductor
+	awaitingLock         sync.Mutex
+	toDriverRingBuffer   rb.ManyToOne
+	driverProxy          driver.Proxy
 
 	counters *counters.MetaDataFlyweight
 	cncFile  *memmap.File
@@ -136,25 +139,63 @@ func Connect(ctx *Context) (*Aeron, error) {
 	return aeron, nil
 }
 
-// Close will terminate client conductor and remove all publications and subscriptions from the media driver
+// Close requests conductor shutdown and releases CnC only after finalization.
+// Stop external publication, subscription and counter users before calling Close.
 // Do not call Close synchronously from a conductor handler; close after the handler returns.
-// The returned error joins the conductor's close error and the CnC close error.
+// A stop timeout or unconfirmed conductor cleanup retains CnC. Call Close again
+// after the conductor completes to release it. A failed CnC unmap can also be retried.
 func (aeron *Aeron) Close() error {
-	conductorErr := aeron.conductor.Close()
-	if nil != conductorErr {
-		aeron.context.errorHandler(conductorErr)
-	}
+	conductorErr, cncErr := aeron.closeClientResources()
+	aeron.notifyCloseErrors(conductorErr, cncErr)
+	return errors.Join(conductorErr, cncErr)
+}
 
+func (aeron *Aeron) closeClientResources() (error, error) {
+	conductorErr := aeron.conductor.Close()
+	aeron.closeMu.Lock()
+	defer aeron.closeMu.Unlock()
+	select {
+	case <-aeron.conductor.closeDone:
+		// Conductor finalization has finished; external borrowers must also be stopped.
+	default:
+		return conductorErr, nil
+	}
+	if aeron.cncReleased {
+		return conductorErr, nil
+	}
 	closeCncFile := aeron.closeCncFile
 	if closeCncFile == nil {
 		closeCncFile = aeron.cncFile.Close
 	}
 	cncErr := closeCncFile()
-	if nil != cncErr {
+	if cncErr == nil {
+		aeron.cncReleased = true
+	}
+	return conductorErr, cncErr
+}
+
+func (aeron *Aeron) notifyCloseErrors(conductorErr, cncErr error) {
+	if conductorErr == nil && cncErr == nil {
+		return
+	}
+	aeron.closeMu.Lock()
+	if aeron.notifyingCloseErrors {
+		aeron.closeMu.Unlock()
+		return
+	}
+	aeron.notifyingCloseErrors = true
+	aeron.closeMu.Unlock()
+	defer func() {
+		aeron.closeMu.Lock()
+		aeron.notifyingCloseErrors = false
+		aeron.closeMu.Unlock()
+	}()
+	if conductorErr != nil {
+		aeron.context.errorHandler(conductorErr)
+	}
+	if cncErr != nil {
 		aeron.context.errorHandler(cncErr)
 	}
-
-	return errors.Join(conductorErr, cncErr)
 }
 
 // AddSubscription will add a new subscription to the driver and wait until it is ready.
