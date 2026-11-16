@@ -170,6 +170,9 @@ func TestRealDriverFailedConstructionReleasesResources(t *testing.T) {
 	failConstruction := func(t *testing.T, ctx *aeron.Context, egressChannel string) {
 		t.Helper()
 		client, err := NewAeronCluster(ctx, options(egressChannel), &connectTestListener{})
+		if client != nil {
+			defer client.CloseLocal() // unexpected success must not leak into later scenarios
+		}
 		if client != nil || err == nil {
 			t.Fatalf("NewAeronCluster = (%v, %v), want (nil, error)", client, err)
 		}
@@ -189,6 +192,9 @@ func TestRealDriverFailedConstructionReleasesResources(t *testing.T) {
 			if err != nil {
 				t.Fatalf("NewAeronCluster: %v", err)
 			}
+			// Covers a failed assertion or a panic below. CloseLocal detaches its
+			// resources first, so after the explicit call this one closes nothing.
+			defer client.CloseLocal()
 			if client.aeronClient.IsClosed() || client.egressSub.IsClosed() {
 				t.Fatal("successful construction returned closed resources")
 			}
