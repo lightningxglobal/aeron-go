@@ -19,6 +19,7 @@ import (
 	"github.com/lirm/aeron-go/aeron"
 	"github.com/lirm/aeron-go/aeron/atomic"
 	"github.com/lirm/aeron-go/aeron/logbuffer"
+	"github.com/lirm/aeron-go/aeron/logbuffer/term"
 	"github.com/lirm/aeron-go/cluster/codecs"
 )
 
@@ -29,12 +30,13 @@ const (
 )
 
 type boundedLogAdapter struct {
-	marshaller     *codecs.SbeGoMarshaller
-	options        *Options
-	agent          *ClusteredServiceAgent
-	image          aeron.Image
-	builder        *bytes.Buffer
-	maxLogPosition int64
+	marshaller      *codecs.SbeGoMarshaller
+	options         *Options
+	agent           *ClusteredServiceAgent
+	image           aeron.Image
+	builder         *bytes.Buffer
+	maxLogPosition  int64
+	fragmentHandler term.FragmentHandler
 }
 
 func (adapter *boundedLogAdapter) isDone() bool {
@@ -44,7 +46,11 @@ func (adapter *boundedLogAdapter) isDone() bool {
 }
 
 func (adapter *boundedLogAdapter) poll(limitPos int64) int {
-	return adapter.image.BoundedPoll(adapter.onFragment, limitPos, adapter.options.LogFragmentLimit)
+	// The service owner reuses this handler across image changes.
+	if adapter.fragmentHandler == nil {
+		adapter.fragmentHandler = adapter.onFragment
+	}
+	return adapter.image.BoundedPoll(adapter.fragmentHandler, limitPos, adapter.options.LogFragmentLimit)
 }
 
 func (adapter *boundedLogAdapter) onFragment(

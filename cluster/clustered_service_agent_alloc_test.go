@@ -38,26 +38,17 @@ func allocHarness(t *testing.T) *terminationHarness {
 	return h
 }
 
-// Known pre-existing H1-class debt, tracked separately and not changed here: the
-// method values passed to interface polls escape (bounded_log_adapter.go:47
-// `adapter.onFragment` in boundedLogAdapter.poll, service_adapter.go:33
-// `adapter.onFragment` in serviceAdapter.poll), so each log poll and each
-// slow-tick service poll allocates one closure. The duty spec pins exactly that baseline,
-// so any allocation added by the termination or leader-log checks fails it;
-// the checks themselves are pinned at zero below.
-const (
-	baselineLogPollMallocs     = 1
-	baselineServicePollMallocs = 1
-)
+// The separate slow-clock service adapter still creates one callback per poll.
+const baselineServicePollMallocs = 1
 
-func TestDutyAllocatesNothingBeyondTheAdapterPollBaseline(t *testing.T) {
+func TestDutyAllocatesNothingBeyondSlowServicePoll(t *testing.T) {
 	for _, tc := range []struct {
 		name string
 		tick bool
 		want uint64
 	}{
-		{"slow tick", true, baselineLogPollMallocs + baselineServicePollMallocs},
-		{"no slow tick", false, baselineLogPollMallocs},
+		{"slow tick", true, baselineServicePollMallocs},
+		{"no slow tick", false, 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			h := allocHarness(t)
@@ -71,7 +62,7 @@ func TestDutyAllocatesNothingBeyondTheAdapterPollBaseline(t *testing.T) {
 				}
 			})
 			if want := tc.want * 100000; got != want {
-				t.Fatalf("doDuty mallocs = %d, want %d (adapter poll baseline only)", got, want)
+				t.Fatalf("doDuty mallocs = %d, want %d (slow service poll only)", got, want)
 			}
 			// The leader log check ran on every duty and never fired.
 			if h.agent.role != Leader || h.image.closes != 0 {
