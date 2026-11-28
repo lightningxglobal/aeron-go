@@ -106,6 +106,7 @@ type ClusteredServiceAgent struct {
 	sessions                 map[int64]ClientSession
 	newSnapshotSession       func(int64, int32, string, []byte, *ClusteredServiceAgent) (*containerClientSession, error)
 	commitPosition           *counters.ReadableCounter
+	polled                   polledLimit
 	sessionMsgHdrBuffer      *atomic.Buffer
 	snapshotTestOps          *snapshotTestOps
 	activeLogTestOps         *activeLogTestOps
@@ -614,11 +615,16 @@ func (agent *ClusteredServiceAgent) doWork() (int, error) {
 	}
 
 	if agent.logAdapter.image != nil {
-		polled := agent.logAdapter.poll(agent.commitPosition.Get())
+		limit := agent.commitPosition.Get()
+		before := polledLimit{valid: true, limit: limit, sessionID: agent.activeLogSessionId, termID: agent.leadershipTermId}
+		polled := agent.logAdapter.poll(limit)
+		agent.polled = before
 		work += polled
 		if polled == 0 && (agent.logAdapter.isDone() || agent.leaderLogEnded()) {
 			agent.closeLog()
 		}
+	} else {
+		agent.polled = polledLimit{}
 	}
 
 	return work, nil
@@ -1215,6 +1221,22 @@ type ServiceProgress struct {
 	LeadershipTermID                                                   int64
 	ActiveLogSessionID                                                 int32
 	JoinPosition, ConsumedPosition, CommitPosition, AppliedLogPosition int64
+	// PolledLimit is the commit position the latest bounded log poll was given
+	// as its limit, read before that poll started. It is NullPosition unless the
+	// poll ran in the active log session and leadership term still current in
+	// this snapshot. CaughtUp does not use it: it is for a caller that wants to
+	// tell a commit tail that moved during the poll (CommitPosition greater than
+	// PolledLimit while ConsumedPosition reached PolledLimit) from a poll that
+	// stopped short of its limit.
+	PolledLimit int64
+}
+
+// polledLimit is what one bounded log poll started from.
+type polledLimit struct {
+	valid     bool
+	limit     int64
+	sessionID int32
+	termID    int64
 }
 
 // ServiceProgress returns one internally consistent view after the current
@@ -1239,6 +1261,11 @@ func (agent *ClusteredServiceAgent) serviceProgress(commitPosition int64) Servic
 		ConsumedPosition:   NullPosition,
 		CommitPosition:     commitPosition,
 		AppliedLogPosition: agent.logPosition,
+		PolledLimit:        NullPosition,
+	}
+	if p := agent.polled; p.valid && agent.activeLogJoined && p.sessionID == agent.activeLogSessionId &&
+		p.termID == agent.leadershipTermId && agent.logAdapter != nil && agent.logAdapter.image != nil {
+		progress.PolledLimit = p.limit
 	}
 	if agent.logAdapter != nil && agent.logAdapter.image != nil {
 		if joinPosition, ok := imageJoinPosition(agent.logAdapter.image); ok {

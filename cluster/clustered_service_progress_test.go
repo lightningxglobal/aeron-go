@@ -187,3 +187,44 @@ func TestActiveLogContinuityUsesImmutableJoinPosition(t *testing.T) {
 		t.Fatal("mismatched join event position accepted")
 	}
 }
+
+func TestServiceProgressPolledLimitIsBoundToTheRoundTermAndLog(t *testing.T) {
+	image := serviceProgressImage(100, 120)
+	agent := &ClusteredServiceAgent{
+		logAdapter:         &boundedLogAdapter{image: image},
+		role:               Leader,
+		leadershipTermId:   7,
+		activeLogSessionId: 11,
+		recoveryComplete:   true,
+		activeLogJoined:    true,
+	}
+	if got := agent.serviceProgress(120).PolledLimit; got != NullPosition {
+		t.Fatalf("PolledLimit before any poll = %d", got)
+	}
+	agent.polled = polledLimit{valid: true, limit: 120, sessionID: 11, termID: 7}
+	// The commit tail moved during the poll: CaughtUp is withdrawn, PolledLimit still says
+	// the round read everything it was given.
+	progress := agent.serviceProgress(128)
+	if progress.CaughtUp || progress.PolledLimit != 120 || progress.ConsumedPosition != 120 {
+		t.Fatalf("commit tail moved in the round: %+v", progress)
+	}
+	for name, mutate := range map[string]func(){
+		"term changed":       func() { agent.leadershipTermId = 8 },
+		"log session change": func() { agent.activeLogSessionId = 12 },
+		"log withdrawn":      func() { agent.activeLogJoined = false },
+		"log closed":         func() { agent.logAdapter.image = nil },
+	} {
+		term, session, joined, adapter := agent.leadershipTermId, agent.activeLogSessionId, agent.activeLogJoined, agent.logAdapter
+		image := agent.logAdapter.image
+		mutate()
+		if got := agent.serviceProgress(128).PolledLimit; got != NullPosition {
+			t.Fatalf("%s: PolledLimit = %d, want NullPosition", name, got)
+		}
+		agent.leadershipTermId, agent.activeLogSessionId, agent.activeLogJoined, agent.logAdapter = term, session, joined, adapter
+		adapter.image = image
+	}
+	agent.polled = polledLimit{}
+	if got := agent.serviceProgress(128).PolledLimit; got != NullPosition {
+		t.Fatalf("PolledLimit after a round without a poll = %d", got)
+	}
+}
