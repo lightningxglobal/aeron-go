@@ -37,9 +37,9 @@ func (i *previewImage) BoundedPoll(fn term.FragmentHandler, limit int64, budget 
 
 type previewService struct {
 	snapshotSessionService
-	agent *ClusteredServiceAgent
+	agent  *ClusteredServiceAgent
 	events []int64
-	stop bool
+	stop   bool
 }
 
 func (s *previewService) OnSessionMessagePreview(id, timestamp, position int64, b *atomic.Buffer, off, size int32) bool {
