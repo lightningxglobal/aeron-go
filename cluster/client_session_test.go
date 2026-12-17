@@ -6,6 +6,7 @@ import (
 
 	"github.com/lirm/aeron-go/aeron"
 	"github.com/lirm/aeron-go/aeron/atomic"
+	"github.com/lirm/aeron-go/aeron/logbuffer"
 	"github.com/lirm/aeron-go/cluster/codecs"
 )
 
@@ -105,5 +106,25 @@ func TestContainerClientSessionOfferFollowsRoleAndConnection(t *testing.T) {
 	agent.role = Leader
 	if result := session.Offer(payload, 0, payload.Capacity(), nil); result != aeron.NotConnected {
 		t.Fatalf("leader offer without publication = %d, want %d", result, aeron.NotConnected)
+	}
+}
+
+func TestSessionClaimDoesNotExposeStaleBody(t *testing.T) {
+	agent := &ClusteredServiceAgent{role: Follower}
+	s := containerClientSession{agent: agent}
+	var claim logbuffer.Claim
+	if b, pos, handled := s.TryClaim(4, &claim); b != nil || pos != ClientSessionMockedOffer || !handled {
+		t.Fatalf("follower: %v %d %v", b, pos, handled)
+	}
+	agent.role = Leader
+	if b, pos, handled := s.TryClaim(4, &claim); b != nil || pos != aeron.NotConnected || !handled {
+		t.Fatalf("disconnected: %v %d %v", b, pos, handled)
+	}
+	agent.sessionMsgHdrBuffer = codecs.MakeClusterMessageBuffer(SessionMessageHeaderTemplateId, SessionMessageHdrBlockLength)
+	s.response = &aeron.Publication{}
+	for _, n := range []int32{-1, 0, 1<<31 - 1} {
+		if b, pos, handled := s.TryClaim(n, &claim); b != nil || pos != 0 || handled {
+			t.Fatalf("length %d: %v %d %v", n, b, pos, handled)
+		}
 	}
 }

@@ -140,7 +140,7 @@ func TestClusteredServiceAgentResponsePublicationRealDriverCycles(t *testing.T) 
 		for i, session := range sessions {
 			t.Logf("cycle=%d client=%d clusterSession=%d stream=%d channel=%s handle=%p registration=%d original=%d aeronSession=%d closed=%v",
 				cycle, client.ClientID(), session.Id(), session.ResponseStreamId(), session.ResponseChannel(), handles[i], handles[i].RegistrationID(), groups[i].original, groups[i].session, handles[i].IsClosed())
-			offerAndReceiveResponse(t, agent, session, receivers[i], fmt.Sprintf("cycle-%d-session-%d", cycle, i))
+			offerAndReceiveResponse(t, agent, session, receivers[i], fmt.Sprintf("cycle-%d-session-%d", cycle, i), cycle%2 == 0)
 		}
 		if err := agent.onActiveLogJoined(Leader, false); err != nil {
 			t.Fatal(err)
@@ -302,14 +302,38 @@ func promoteResponseSessions(t *testing.T, agent *ClusteredServiceAgent, session
 	return handles, groups
 }
 
-func offerAndReceiveResponse(t *testing.T, agent *ClusteredServiceAgent, session *containerClientSession, receiver *aeron.Subscription, text string) {
+func offerAndReceiveResponse(t *testing.T, agent *ClusteredServiceAgent, session *containerClientSession, receiver *aeron.Subscription, text string, useClaim bool) {
 	t.Helper()
 	payload := atomic.MakeBuffer([]byte(text))
 	deadline := time.Now().Add(5 * time.Second)
 	offered, received := false, false
 	for !received && time.Now().Before(deadline) {
 		if !offered {
-			result := session.Offer(payload, 0, payload.Capacity(), nil)
+			var result int64
+			if useClaim {
+				var claim logbuffer.Claim
+				if _, _, handled := session.TryClaim(payload.Capacity(), nil); handled {
+					t.Fatal("nil claim attempted to reserve a frame")
+				}
+				if _, _, handled := session.TryClaim(session.response.MaxPayloadLength(), &claim); handled {
+					t.Fatal("oversized response attempted a claim")
+				}
+				body, pos, handled := session.TryClaim(payload.Capacity(), &claim)
+				if !handled {
+					t.Fatal("small response did not use claim")
+				}
+				result = pos
+				if body != nil {
+					if len(body) != len(text) || cap(body) != len(text) {
+						claim.Abort()
+						t.Fatal("claim exposed bytes outside the response")
+					}
+					copy(body, text)
+					claim.Commit()
+				}
+			} else {
+				result = session.Offer(payload, 0, payload.Capacity(), nil)
+			}
 			if result > 0 {
 				offered = true
 			} else if result != aeron.BackPressured && result != aeron.AdminAction {

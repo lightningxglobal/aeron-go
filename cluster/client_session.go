@@ -13,8 +13,11 @@
 package cluster
 
 import (
+	"unsafe"
+
 	"github.com/lirm/aeron-go/aeron"
 	"github.com/lirm/aeron-go/aeron/atomic"
+	"github.com/lirm/aeron-go/aeron/logbuffer"
 	"github.com/lirm/aeron-go/aeron/logbuffer/term"
 )
 
@@ -32,7 +35,6 @@ type ClientSession interface {
 	// IsClosing reports whether a close request has been sent successfully.
 	IsClosing() bool
 	Offer(*atomic.Buffer, int32, int32, term.ReservedValueSupplier) int64
-	// TryClaim(...)
 }
 
 type containerClientSession struct {
@@ -121,4 +123,37 @@ func (s *containerClientSession) Offer(
 		length,
 		reservedValueSupplier,
 	)
+}
+
+// TryClaim is an optional ClientSession extension for single-frame replies.
+// A non-nil body must be filled and committed or aborted on the service thread
+// before returning to the agent. Only handled=false permits fallback to Offer.
+func (s *containerClientSession) TryClaim(length int32, claim *logbuffer.Claim) (body []byte, position int64, handled bool) {
+	a := s.agent
+	if a.role != Leader {
+		return nil, ClientSessionMockedOffer, true
+	}
+	if s.response == nil {
+		return nil, aeron.NotConnected, true
+	}
+	h := a.sessionMsgHdrBuffer
+	n := h.Capacity()
+	if claim == nil || length < 0 || length > s.response.MaxPayloadLength()-n {
+		return nil, 0, false
+	}
+	position = s.response.TryClaim(n+length, claim)
+	if position <= 0 {
+		return nil, position, true
+	}
+	defer func() {
+		if body == nil {
+			claim.Abort()
+		}
+	}()
+	h.PutInt64(SBEHeaderLength+8, s.id)
+	h.PutInt64(SBEHeaderLength+16, a.clusterTime)
+	buf := claim.Buffer()
+	buf.PutBytes(claim.Offset(), h, 0, n)
+	body = unsafe.Slice((*byte)(unsafe.Add(buf.Ptr(), claim.Offset()+n)), length)
+	return body, position, true
 }
