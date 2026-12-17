@@ -37,6 +37,8 @@ type boundedLogAdapter struct {
 	builder         *bytes.Buffer
 	maxLogPosition  int64
 	fragmentHandler term.FragmentHandler
+	previewer       SessionMessagePreviewer
+	previewHandler  func(*atomic.Buffer, int32, int32, int64) bool
 }
 
 func (adapter *boundedLogAdapter) isDone() bool {
@@ -49,6 +51,17 @@ func (adapter *boundedLogAdapter) poll(limitPos int64) int {
 	// The service owner reuses this handler across image changes.
 	if adapter.fragmentHandler == nil {
 		adapter.fragmentHandler = adapter.onFragment
+		if adapter.agent != nil {
+			if p, ok := adapter.agent.service.(SessionMessagePreviewer); ok {
+				adapter.previewer = p
+				adapter.previewHandler = adapter.previewMessage
+			}
+		}
+	}
+	if adapter.previewHandler != nil {
+		if img, ok := adapter.image.(previewImageReader); ok {
+			img.PreviewBounded(adapter.previewHandler, limitPos, adapter.options.LogFragmentLimit)
+		}
 	}
 	return adapter.image.BoundedPoll(adapter.fragmentHandler, limitPos, adapter.options.LogFragmentLimit)
 }

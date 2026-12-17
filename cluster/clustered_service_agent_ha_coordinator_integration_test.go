@@ -52,6 +52,7 @@ type haStatus struct {
 	Session               int64
 	OpenCount, CloseCount int
 	Barrier               string
+	PreviewHits           int
 	Offer                 int64
 	Handle                *haHandle
 	Retired               []haHandle
@@ -298,10 +299,30 @@ func TestClusteredServiceAgentGoServiceThreeMemberHASmoke(t *testing.T) {
 	f := newHAFixture(t)
 	f.connect()
 	f.barrier("startup")
+	f.checkPreview("before")
 	f.cycle()
+	f.checkPreview("after")
 	f.closeSession()
 	f.stopAndReap(5 * time.Second)
 }
+func (f *haFixture) checkPreview(phase string) {
+	before, ok := f.statuses()
+	if !ok {
+		f.t.Fatal("missing service status")
+	}
+	f.barrier("preview-" + phase)
+	after, ok := f.statuses()
+	if !ok {
+		f.t.Fatal("missing service status after preview")
+	}
+	for i, state := range after {
+		f.t.Logf("%s election member %d preview hits %d", phase, i, state.PreviewHits)
+		if state.PreviewHits <= before[i].PreviewHits {
+			f.t.Fatalf("member %d did not preview the committed message", i)
+		}
+	}
+}
+
 func (f *haFixture) connect() {
 	opts := cc.NewOptions()
 	opts.IngressChannel = "aeron:udp"

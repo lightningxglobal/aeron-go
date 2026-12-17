@@ -48,6 +48,7 @@ type haStatus struct {
 	Session               int64
 	OpenCount, CloseCount int
 	Barrier               string
+	PreviewHits           int
 	Offer                 int64
 	Handle                *haHandle
 	Retired               []haHandle
@@ -58,9 +59,19 @@ type haService struct {
 	barrier string
 	offer   int64
 	closes  int
+	preview int64
+	hits    int
 }
 
-func (s *haService) OnSessionMessage(session ClientSession, _ int64, buffer *ab.Buffer, offset, length int32, _ *logbuffer.Header) {
+func (s *haService) OnSessionMessagePreview(_, _, position int64, _ *ab.Buffer, _, _ int32) bool {
+	s.preview = position
+	return true
+}
+
+func (s *haService) OnSessionMessage(session ClientSession, _ int64, buffer *ab.Buffer, offset, length int32, header *logbuffer.Header) {
+	if s.preview == header.Position() {
+		s.hits++
+	}
 	s.barrier = string(buffer.GetBytesArray(offset, length))
 	s.offer = session.Offer(buffer, offset, length, nil)
 }
@@ -140,7 +151,7 @@ func TestGoServiceHAHelper(t *testing.T) {
 		}
 		next = time.Now().Add(20 * time.Millisecond)
 		st := &haStatus{Phase: "DUTY", Time: time.Now().UnixMilli(), Instance: instance, Client: agent.aeronClient.ClientID(), Progress: agent.ServiceProgress(), Session: -1,
-			OpenCount: service.sessionOpenCalls, CloseCount: service.closes, Barrier: service.barrier, Offer: service.offer, LeaderLogEnds: leaderLogEnds}
+			OpenCount: service.sessionOpenCalls, CloseCount: service.closes, Barrier: service.barrier, PreviewHits: service.hits, Offer: service.offer, LeaderLogEnds: leaderLogEnds}
 		for _, clientSession := range agent.sessions {
 			session := clientSession.(*containerClientSession)
 			st.Session = session.Id()
